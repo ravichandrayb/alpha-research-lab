@@ -1,0 +1,121 @@
+# Alpha Research Lab
+
+Searches NIFTY, BANKNIFTY and FINNIFTY history for tradable patterns, tries hard to prove each one false, and paper trades the few that survive.
+
+**Paper trading only.** Kite is reached through a wrapper that allows market-data calls and refuses everything else. There is no order code in this repository, and a test checks that.
+
+## Quick start
+
+Needs Python 3.11+, Node 18+ and Docker (for PostgreSQL).
+
+```bash
+docker compose up -d db
+cd backend
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+```
+
+On a Mac, XGBoost also needs `brew install libomp`.
+
+Try it on a simulated market first (about 5 minutes):
+
+```bash
+python -m alpha_lab.cli demo            # one hidden effect: should be found
+python -m alpha_lab.cli serve           # API on http://127.0.0.1:5002
+```
+
+In a second terminal:
+
+```bash
+cd frontend && npm install && npm run dev      # http://127.0.0.1:3001
+```
+
+Before loading real data, run `python -m alpha_lab.cli purge-synthetic`. For a market with nothing to find, use `demo --edge 0`; it should accept nothing.
+
+## Real data
+
+A job needs at least 250 sessions of 5-minute futures bars for the index and, for the relationship features, its related index. **Kite does not provide intraday candles for expired contracts**, so that history has to come from files. Kite then keeps it up to date.
+
+```bash
+# CSV, Parquet, a zip of CSVs, or a folder of any of these. Ticks or bars.
+python -m alpha_lab.cli import-bars   ~/data/nifty_fut.zip --symbol NIFTY
+python -m alpha_lab.cli import-bars   ~/data/nifty_spot.csv --symbol NIFTY --kind SPOT
+python -m alpha_lab.cli import-options ~/data/nifty_options.zip --symbol NIFTY
+python -m alpha_lab.cli status
+
+python -m alpha_lab.cli collect         # recent futures and spot bars from Kite
+python -m alpha_lab.cli live            # leave running in market hours: collects, then paper trades
+```
+
+If column names are not recognised, map them: `--col ts=Timestamp --col ltp=LastPrice`. Add `--dayfirst` for DD-MM-YYYY dates and `--cumulative-volume` if volume is the day's running total. Futures files should include an expiry column, so rolls are not mistaken for price moves.
+
+Options history is optional. Without it, options features and the spread check are skipped.
+
+## How a job works
+
+1. **Characteristics.** 144 measures of price, volume, positioning, options, volatility, index relationships and timing. Each is recomputed with later data deleted; any that changes was using the future and is dropped.
+2. **Split.** By session, in time order: 50% discovery, 30% validation, 20% holdout.
+3. **Search.** Five engines propose conditions using discovery data only: conditional statistics, stepwise refinement, market states (K-means, Gaussian mixture, hidden Markov), tree models (random forest, XGBoost) and time-series tests. Your own questions in `backend/config/questions.yaml` are tested alongside.
+4. **Validation.** The best 40 distinct candidates face twelve gates.
+5. **Paper trading.** You choose which accepted strategies to start.
+
+| Gate | What it requires |
+|---|---|
+| No look-ahead | No input changes when later data is deleted |
+| No leakage | Training and test sessions separated by an embargo |
+| Survives the count of everything tried | False-discovery rate of 10% or less over every hypothesis in the run |
+| Purged cross-validation | Profitable after costs in at least 60% of held-out blocks |
+| Enough trades | 40 or more in validation |
+| Walk-forward | Profitable overall and in at least 60% of steps, re-learning cut-offs each time |
+| Significant on fresh data | False-discovery rate of 10% or less over all candidates |
+| Survives higher costs | Still profitable with slippage 1.5 times higher |
+| Survives a late entry | Still profitable when entered one bar late |
+| Stable across regimes | Profitable in at least 60% of volatility and trend regimes |
+| Not one lucky month | No month supplies over half the profit |
+| Final holdout | Significant on data nothing else has touched |
+
+At most three candidates per run may open the holdout. Every look is recorded permanently and makes the limit stricter, so re-running until something passes does not work.
+
+### Choices worth knowing
+
+- **All history is priced at today's costs.** Futures STT went from 0.02% to 0.05% in April 2026. A pattern that only paid under the old rate is not useful now. Set `cost_mode` to `historical` to use each date's rates. A BANKNIFTY futures round trip costs about 8 bps, including 1 bp of assumed slippage per side.
+- **Edges are measured on futures.** An accepted strategy is then replayed through recorded option quotes as a credit spread and a debit spread, buying at the ask and selling at the bid. A spread can only be paper traded if it passes that replay. Every short option must be covered by a long one.
+- **Trades last 15, 30 or 60 minutes** and always close the same day.
+- **HOLD is the default.** Stale data, a missing bar, a missing input or an error all mean HOLD.
+- **Decay monitor.** Suspends a strategy once its paper results are far likelier under "no edge" than under the validated edge.
+
+## How well does it work?
+
+Tested on simulated markets of 600 sessions, with no hint from `questions.yaml`:
+
+| Market | Result |
+|---|---|
+| Pure noise | Nothing accepted in 8 markets, about 1 million hypotheses |
+| Hidden effect of 22 bps before costs | Found in 5 of 10 markets |
+| Hidden effect of 35 bps before costs | Found in 6 of 6 markets |
+
+So it is built to miss a modest real edge sooner than report a false one. **It has not been run on real market data, and nothing here shows that a tradable edge exists.** Expect most runs to accept nothing. This is research software, not investment advice.
+
+## Settings
+
+Defaults are in `backend/alpha_lab/config.py`. Override them for one run:
+
+```bash
+python -m alpha_lab.cli discover --symbol NIFTY --options '{"slippage_bps": 1.5, "horizons": [6, 12]}'
+```
+
+Choose settings before looking at results. Charges and lot sizes are dated tables in `backend/alpha_lab/costs.py`; update them when NSE or the Budget changes a rate.
+
+## Tests
+
+```bash
+cd backend && python -m pytest          # about 5 minutes
+```
+
+They include a planted look-ahead leak that must be caught, noise that must yield nothing, and a check that paper trading reproduces the backtest trade for trade.
+
+## More
+
+- [Adding this to the options dashboard](docs/INTEGRATION.md)
+- The API has no login. It listens on 127.0.0.1 and refuses posts from other websites. Put it behind authentication before exposing it.

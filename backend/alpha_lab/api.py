@@ -1,0 +1,221 @@
+"""REST API. Mounts on its own (`create_app`) or inside the existing Flask backend
+(`app.register_blueprint(blueprint())`)."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from datetime import date, datetime
+from pathlib import Path
+from urllib.parse import urlparse
+
+from flask import Blueprint, Flask, abort, jsonify, request
+from sqlalchemy import func, select
+
+from .config import SYMBOLS, ResearchConfig
+from .data.store import coverage
+from .db import HoldoutLook, Hypothesis, Job, PaperPosition, Pattern, Strategy, make_session, now_ist
+from .paper import engine as paper
+from .research import create_job
+from .validation.gates import GATES
+
+ORIGINS = {o.strip() for o in os.environ.get(
+    "ALPHA_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001").split(",") if o.strip()}
+
+
+def _plain(v):
+    if isinstance(v, (datetime, date)):
+        return v.isoformat()
+    return v
+
+
+def _row(obj, *names):
+    return {n: _plain(getattr(obj, n)) for n in names}
+
+
+def _alive(pid) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        return True
+
+
+def _reap(s):
+    """A job whose process has died must not look as if it were still running."""
+    for j in s.scalars(select(Job).where(Job.status.in_(["queued", "running"]))):
+        old = j.created_at and (now_ist() - j.created_at).total_seconds() > 60
+        if (j.pid and not _alive(j.pid)) or (not j.pid and old):
+            j.status, j.stage, j.error, j.finished_at = "failed", "Stopped", "The research process ended unexpectedly.", now_ist()
+    s.commit()
+
+
+def blueprint(sessions=None, launch=None) -> Blueprint:
+    S = sessions or make_session()
+    bp = Blueprint("alpha_lab", __name__, url_prefix="/api/alpha")
+
+    def spawn(job_id: int):
+        env = {**os.environ}
+        env.setdefault("PYTHONPATH", str(Path(__file__).parent.parent))
+        p = subprocess.Popen([sys.executable, "-m", "alpha_lab.cli", "run-job", str(job_id)], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with S() as s:
+            s.get(Job, job_id).pid = p.pid
+            s.commit()
+        import threading
+        threading.Thread(target=p.wait, daemon=True).start()   # so a finished job is not left as a zombie
+
+    start_job = launch or spawn
+
+    @bp.before_request
+    def same_site_only():
+        # There is no login, so another website open in the browser must not be able to post here.
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("Origin")
+            if origin and origin not in ORIGINS and urlparse(origin).netloc != request.host:
+                abort(403, "Requests from other websites are not allowed.")
+            if not request.is_json:
+                abort(415, "Send JSON.")
+
+    @bp.after_request
+    def cors(resp):
+        origin = request.headers.get("Origin")
+        if origin in ORIGINS:
+            resp.headers["Access-Control-Allow-Origin"] = origin
+            resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+            resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            resp.headers["Vary"] = "Origin"
+        return resp
+
+    @bp.errorhandler(400)
+    @bp.errorhandler(403)
+    @bp.errorhandler(404)
+    @bp.errorhandler(409)
+    @bp.errorhandler(415)
+    def problem(e):
+        return jsonify(error=e.description), e.code
+
+    @bp.errorhandler(paper.PaperError)
+    @bp.errorhandler(ValueError)
+    def bad(e):
+        return jsonify(error=str(e)), 400
+
+    def job_dict(j, full=False):
+        d = _row(j, "id", "symbol", "status", "stage", "progress", "error", "created_at", "finished_at")
+        d["summary"] = j.summary or {}
+        if full:
+            d["config"] = j.config
+        return d
+
+    def latest(s, job_id):
+        if job_id:
+            return job_id
+        return s.scalar(select(func.max(Job.id)).where(Job.status == "done"))
+
+    @bp.get("/status")
+    def status():
+        with S() as s:
+            cov = [{**c, "from": _plain(c["from"]), "to": _plain(c["to"])} for c in coverage(s)]
+            return jsonify(coverage=cov, synthetic=any(c["synthetic"] for c in cov), symbols=SYMBOLS, execution="PAPER_ONLY",
+                           defaults=ResearchConfig().to_dict(), gates=[{"key": k, "name": n} for k, n in GATES],
+                           holdout_looks=s.scalar(select(func.count()).select_from(HoldoutLook)))
+
+    @bp.get("/jobs")
+    def jobs():
+        with S() as s:
+            _reap(s)
+            return jsonify([job_dict(j) for j in s.scalars(select(Job).order_by(Job.id.desc()).limit(50))])
+
+    @bp.get("/jobs/<int:i>")
+    def job(i):
+        with S() as s:
+            return jsonify(job_dict(s.get(Job, i) or abort(404, "No such job"), True))
+
+    @bp.post("/jobs")
+    def new_job():
+        body = request.get_json()
+        with S() as s:
+            _reap(s)
+            if s.scalar(select(Job.id).where(Job.status.in_(["queued", "running"]))):
+                abort(409, "A discovery job is already running. Wait for it to finish.")
+            j = create_job(s, body.get("symbol", "BANKNIFTY"), body.get("options"))
+            out = job_dict(j)
+        start_job(out["id"])
+        return jsonify(out), 201
+
+    @bp.get("/patterns")
+    def patterns():
+        with S() as s:
+            jid = latest(s, request.args.get("job", type=int))
+            q = select(Pattern).where(Pattern.job_id == jid).order_by(Pattern.id)
+            return jsonify(job=jid, items=[_row(p, "id", "engine", "title", "detail", "data") for p in s.scalars(q)])
+
+    def brief(h):
+        d = _row(h, "id", "job_id", "symbol", "engine", "title", "status", "failed_gate", "score", "discovery")
+        v = h.evidence.get("validation", {})
+        d["validation"] = {k: v.get(k) for k in ("trades", "net", "t", "p", "win_rate", "interval")}
+        d["passed"] = sum(g["passed"] is True for g in h.evidence["gates"])
+        d["gates"] = [{"key": g["key"], "passed": g["passed"]} for g in h.evidence["gates"]]
+        return d
+
+    @bp.get("/candidates")
+    def candidates():
+        with S() as s:
+            jid = latest(s, request.args.get("job", type=int))
+            items = [brief(h) for h in s.scalars(select(Hypothesis).where(Hypothesis.job_id == jid))]
+            items.sort(key=lambda d: (d["status"] != "accepted", -d["passed"], -(d["validation"]["t"] or -99)))
+            return jsonify(job=jid, items=items)
+
+    @bp.get("/candidates/<int:i>")
+    def candidate(i):
+        with S() as s:
+            h = s.get(Hypothesis, i) or abort(404, "No such candidate")
+            return jsonify({**brief(h), "spec": h.spec, "evidence": h.evidence, "created_at": _plain(h.created_at)})
+
+    def strat(s, st):
+        d = _row(st, "id", "hypothesis_id", "version", "symbol", "title", "rule", "structure", "spread_replay", "expectancy", "score", "status",
+                 "synthetic", "paper_from", "last_bar", "decay", "created_at")
+        rows = list(s.scalars(select(PaperPosition).where(PaperPosition.strategy_id == st.id).order_by(PaperPosition.id)))
+        closed = [p for p in rows if p.status == "closed"]
+        d["paper"] = {"closed": len(closed), "net_rupees": sum(p.net_rupees for p in closed),
+                      "net_bps": sum(p.net_bps for p in closed) / len(closed) if closed else None,
+                      "win_rate": sum(p.net_bps > 0 for p in closed) / len(closed) if closed else None,
+                      "open": sum(p.status in ("open", "pending") for p in rows)}
+        a = paper.current_action(s, st)
+        d["signal"] = {**a, "ts": _plain(a["ts"])}
+        return d
+
+    @bp.get("/strategies")
+    def strategies():
+        with S() as s:
+            return jsonify([strat(s, x) for x in s.scalars(select(Strategy).order_by(Strategy.score.desc()))])
+
+    @bp.get("/strategies/<int:i>/positions")
+    def positions(i):
+        with S() as s:
+            q = select(PaperPosition).where(PaperPosition.strategy_id == i).order_by(PaperPosition.id.desc()).limit(500)
+            return jsonify([_row(p, "id", "status", "direction", "signal_ts", "entry_ts", "entry_price", "exit_ts", "exit_price", "qty", "legs",
+                                 "gross_bps", "net_bps", "net_rupees", "note") for p in s.scalars(q)])
+
+    @bp.post("/strategies/<int:i>/paper/start")
+    def start(i):
+        with S() as s:
+            return jsonify(strat(s, paper.start(s, i, request.get_json().get("structure", "futures"))))
+
+    @bp.post("/strategies/<int:i>/paper/stop")
+    def stop(i):
+        with S() as s:
+            return jsonify(strat(s, paper.stop(s, i)))
+
+    return bp
+
+
+def create_app(sessions=None, launch=None) -> Flask:
+    app = Flask(__name__)
+    app.register_blueprint(blueprint(sessions, launch))
+    app.get("/health")(lambda: {"ok": True})
+    return app

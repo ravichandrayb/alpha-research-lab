@@ -1,0 +1,15 @@
+# Your own research questions. Each is tested alongside whatever the engine finds by itself,
+# always gets a full evidence report, and counts as an attempt like any other.
+#
+# lo/hi are quantile ranges: {lo: 0, hi: 0.2} means "in its lowest fifth".
+# The engine works out the direction. Feature names: run `python -m alpha_lab.cli features`.
+- name: "Sharp fall, volume drying up, futures OI rising"
+  terms:
+    - {f: price_ret_6, lo: 0.0, hi: 0.2}
+    - {f: volume_trend_3, lo: 0.0, hi: 0.4}
+    - {f: oi_change_6, lo: 0.5, hi: 1.0}
+- name: "Sharp rise, volume drying up, futures OI rising"
+  terms:
+    - {f: price_ret_6, lo: 0.8, hi: 1.0}
+    - {f: volume_trend_3, lo: 0.0, hi: 0.4}
+    - {f: oi_change_6, lo: 0.5, hi: 1.0}

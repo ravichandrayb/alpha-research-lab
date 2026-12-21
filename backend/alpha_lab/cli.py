@@ -1,0 +1,215 @@
+"""Command line: python -m alpha_lab.cli <command>"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from datetime import timedelta
+from pathlib import Path
+
+import pandas as pd
+
+from .config import SYMBOLS
+from .db import Job, Strategy, make_session, now_ist
+
+
+def _env():
+    f = Path(__file__).parent.parent / ".env"
+    if f.exists():
+        from dotenv import load_dotenv
+        load_dotenv(f)
+
+
+def _columns(items):
+    out = {}
+    for x in items or []:
+        if "=" not in x:
+            raise ValueError(f"Write --col as ours=theirs, for example --col ts=Timestamp (got '{x}')")
+        k, v = x.split("=", 1)
+        out[k] = v
+    return out
+
+
+def _discover(S, symbol, options):
+    from .research import Runner, create_job
+    with S() as s:
+        i = create_job(s, symbol, options).id
+    print(f"Job {i}: searching {symbol}. This takes a minute or two.")
+    out = Runner(S, i).run()
+    for f in out["funnel"]:
+        print(f"  {f['stage']:<34}{f['count']:>9,}")
+    if out["synthetic"]:
+        print("  This was SIMULATED data. It says nothing about real markets.")
+    return i, out
+
+
+def replay(S, strategy_id: int, start, end, demo=False) -> dict:
+    """Run a strategy through stored bars as if live, one session at a time."""
+    from .paper import engine
+    with S() as s:
+        st = engine.start(s, strategy_id, at=pd.Timestamp(start).to_pydatetime(), demo=demo)
+        for day in pd.bdate_range(start, end):
+            engine.process(s, st, (day + timedelta(hours=15, minutes=31)).to_pydatetime(), live=False)
+            if st.status == "suspended":
+                break
+        return st.decay or {}
+
+
+def live_loop(S, symbols, once=False):
+    """Collect data and advance paper trading through the session."""
+    from .data.kite import Collector, connect
+    from .data.store import last_bar_ts
+    from .paper.engine import tick
+    col = Collector(connect(), S)
+    need = sorted(set(symbols) | {"NIFTY", "BANKNIFTY"})
+    print(f"Collecting {', '.join(need)}. Paper trading only. Ctrl+C to stop.")
+    done = None
+    while True:
+        now = now_ist()
+        slot = now.replace(minute=now.minute - now.minute % 5, second=0, microsecond=0)
+        mins = now.hour * 60 + now.minute
+        if once or (now.weekday() < 5 and 9 * 60 + 15 <= mins <= 15 * 60 + 35):
+            into = (now - slot).total_seconds()
+            # Option quotes are taken just BEFORE a bar closes, so the signal at the close may use them.
+            if once or into >= 275:
+                for s in symbols:
+                    _try(f"{s} options", lambda: col.snapshot_chain(s, now_ist()))
+                if not once:
+                    time.sleep(max(0, 304 - (now_ist() - slot).total_seconds()))
+                slot = slot + timedelta(minutes=5)
+            if once or slot != done:
+                for s in need:
+                    # Kite can publish a finished bar a few seconds late, so ask again before giving up.
+                    for attempt in range(1 if once else 4):
+                        _try(f"{s} bars", lambda: col.collect_bars(s, now_ist(), 5 if done is None else 0))
+                        with S() as db:
+                            newest = last_bar_ts(db, s)
+                        if newest and newest >= slot - timedelta(minutes=5) or slot.hour * 60 + slot.minute <= 9 * 60 + 15:
+                            break
+                        time.sleep(6)
+                print(f"{now_ist():%H:%M:%S} paper: {tick(S)}")
+                done = slot
+        if once:
+            return
+        time.sleep(3)
+
+
+def _try(what, fn):
+    try:
+        fn()
+    except Exception as e:           # a failed fetch leaves data stale, and stale data means HOLD
+        print(f"{now_ist():%H:%M:%S} {what} failed: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+def main(argv=None):
+    _env()
+    p = argparse.ArgumentParser(prog="alpha_lab")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="what is stored")
+    sub.add_parser("features", help="list feature names")
+    x = sub.add_parser("import-bars", help="futures or spot history: CSV, Parquet, zip or folder")
+    x.add_argument("path"), x.add_argument("--symbol", required=True, choices=SYMBOLS)
+    x.add_argument("--kind", default="FUT", choices=["FUT", "SPOT"])
+    x.add_argument("--cumulative-volume", action="store_true", help="volume is the day's running total")
+    y = sub.add_parser("import-options", help="option quotes: CSV, Parquet, zip or folder")
+    y.add_argument("path"), y.add_argument("--symbol", required=True, choices=SYMBOLS)
+    y.add_argument("--every", default="5min")
+    for q in (x, y):
+        q.add_argument("--col", action="append", metavar="OURS=THEIRS")
+        q.add_argument("--dayfirst", action="store_true", help="dates are DD-MM-YYYY")
+    c = sub.add_parser("collect", help="fetch recent futures and spot bars from Kite")
+    c.add_argument("--days", type=int, default=60), c.add_argument("--symbols", nargs="+", default=list(SYMBOLS), choices=SYMBOLS)
+    v = sub.add_parser("live", help="collect and paper trade through the session")
+    v.add_argument("--symbols", nargs="+", default=["NIFTY", "BANKNIFTY"], choices=SYMBOLS), v.add_argument("--once", action="store_true")
+    d = sub.add_parser("discover", help="run a discovery job now")
+    d.add_argument("--symbol", default="BANKNIFTY", choices=SYMBOLS), d.add_argument("--options", default="{}", help="JSON settings")
+    r = sub.add_parser("run-job")
+    r.add_argument("id", type=int)
+    m = sub.add_parser("demo", help="simulated market, discovery and paper replay")
+    m.add_argument("--edge", type=float, default=35.0, help="planted effect in bps; 0 for pure noise")
+    m.add_argument("--seed", type=int, default=1)
+    sub.add_parser("purge-synthetic", help="delete all simulated data and strategies found in it")
+    w = sub.add_parser("serve", help="start the API")
+    w.add_argument("--port", type=int, default=5002), w.add_argument("--host", default="127.0.0.1")
+    a = p.parse_args(argv)
+    S = make_session()
+
+    if a.cmd == "status":
+        from .data.store import coverage
+        with S() as s:
+            rows = coverage(s)
+        print("Nothing stored yet." if not rows else "\n".join(
+            f"{r['symbol']:<10} {r['kind']:<8} {r['rows']:>10,}  {r['from']:%d %b %Y} to {r['to']:%d %b %Y %H:%M}{'  SIMULATED' if r['synthetic'] else ''}" for r in rows))
+    elif a.cmd == "features":
+        from .data.store import load_dataset
+        from .data import synthetic
+        import tempfile
+        from .features.engine import MODULES, compute, module_of
+        with tempfile.TemporaryDirectory() as t:
+            T = make_session(f"sqlite:///{t}/f.db")
+            with T() as s:
+                synthetic.store(s, sessions=30)
+                names = compute(load_dataset(s, "BANKNIFTY", "NIFTY")).columns
+            T.kw["bind"].dispose()
+        for k, label in MODULES.items():
+            print(f"\n{label}\n  " + "\n  ".join(n for n in names if module_of(n) == k))
+    elif a.cmd == "import-bars":
+        from .data.importer import import_bars
+        with S() as s:
+            print(json.dumps(import_bars(s, a.path, a.symbol, a.kind, _columns(a.col), a.dayfirst, a.cumulative_volume), indent=2))
+    elif a.cmd == "import-options":
+        from .data.importer import import_options
+        with S() as s:
+            print(json.dumps(import_options(s, a.path, a.symbol, _columns(a.col), a.dayfirst, a.every), indent=2))
+    elif a.cmd == "collect":
+        from .data.kite import Collector, connect
+        col = Collector(connect(), S)
+        for sym in a.symbols:
+            print(sym, json.dumps(col.collect_bars(sym, now_ist(), a.days)))
+    elif a.cmd == "live":
+        live_loop(S, a.symbols, a.once)
+    elif a.cmd == "discover":
+        _discover(S, a.symbol, json.loads(a.options))
+    elif a.cmd == "run-job":
+        from .research import Runner
+        Runner(S, a.id).run()
+    elif a.cmd == "demo":
+        from sqlalchemy import select, func
+        from .data import synthetic
+        from .db import Bar
+        with S() as s:
+            if s.scalar(select(func.count()).select_from(Bar).where(Bar.source != "synthetic")):
+                sys.exit("This database holds real data. Point DATABASE_URL at an empty database for the demo.")
+            print("Building 660 simulated sessions. Takes a minute or two.")
+            synthetic.store(s, sessions=660, seed=a.seed, edge_bps=a.edge)
+        cut = pd.bdate_range(end="2026-12-18", periods=60)
+        job, _ = _discover(S, "BANKNIFTY", {"end": str((cut[0] - pd.Timedelta(days=1)).date())})
+        with S() as s:
+            ids = list(s.scalars(select(Strategy.id).where(Strategy.status == "approved")))
+        for i in ids:
+            d = replay(S, i, cut[0], cut[-1], demo=True)
+            print(f"  Replayed strategy {i} on the 60 sessions after discovery: {d.get('trades', 0)} trades, "
+                  f"{d.get('live') or 0:+.1f} bps each (validated {d.get('expected') or 0:+.1f}), {d.get('status', 'no trades')}")
+    elif a.cmd == "purge-synthetic":
+        from sqlalchemy import delete, select
+        from .data.store import delete_synthetic
+        from .db import Decision, HoldoutLook, Hypothesis, PaperPosition, Pattern
+        with S() as s:
+            jobs = [j.id for j in s.scalars(select(Job)) if (j.summary or {}).get("synthetic") or j.status == "failed"]
+            strat = select(Strategy.id).where(Strategy.synthetic)
+            for M, cond in ((PaperPosition, PaperPosition.strategy_id.in_(strat)), (Decision, Decision.strategy_id.in_(strat)),
+                            (Strategy, Strategy.synthetic), (Hypothesis, Hypothesis.job_id.in_(jobs)), (Pattern, Pattern.job_id.in_(jobs)),
+                            (HoldoutLook, HoldoutLook.job_id.in_([j for j in jobs])), (Job, Job.id.in_(jobs))):
+                s.execute(delete(M).where(cond).execution_options(synchronize_session=False))
+            print(f"Removed {delete_synthetic(s):,} simulated rows and {len(jobs)} job(s).")
+    elif a.cmd == "serve":
+        from .api import create_app
+        create_app(S).run(a.host, a.port, threaded=True, debug=False)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, FileNotFoundError) as e:
+        sys.exit(f"Error: {e}")
