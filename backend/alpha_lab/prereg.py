@@ -114,15 +114,14 @@ def gap_fade(D: Data, p: dict) -> pd.DataFrame:
     return _finish(rows)
 
 
-def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
-    """Iron condor on the nearest expiry, entered `sessions_before` weekdays before it. Short
-    strikes one expected move (the at-the-money straddle) from the forward, long wings one more
-    expected move out. Sold at the bid, bought at the ask, held to expiry, settled on the index's
-    average over the last half hour. Returned as bps of the most the trade can lose.
-    `spread_mult` widens every bid-ask spread around its mid, for cost sensitivity only."""
+def _prepared(D: Data, spread_mult: float = 1.0):
+    """Usable option prices, split by day once and kept on `D`, so that no step re-scans every quote.
+    Without bid and ask, prices are the last trade less or plus the assumed half-spread."""
+    cache = D.__dict__.setdefault("_prep", {})
+    key = (id(D.snaps), spread_mult)                          # replacing D.snaps invalidates it
+    if key in cache:
+        return cache[key]
     S = D.snaps
-    if S.empty:
-        return _finish([])
     quoted = S.bid.gt(0) & S.ask.gt(0) & S.ask.ge(S.bid)
     traded = ~quoted & S.ltp.gt(0) & S.bid.isna() & S.ask.isna()
     half = np.maximum(ASSUMED_HALF[0], ASSUMED_HALF[1] * S.ltp)
@@ -131,6 +130,21 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
     if spread_mult != 1.0:
         mid0 = (S.bid + S.ask) / 2
         S = S.assign(bid=mid0 - (mid0 - S.bid) * spread_mult, ask=mid0 + (S.ask - mid0) * spread_mult)
+    S = S.assign(d=S.ts.dt.normalize(), exp=pd.to_datetime(S.expiry))
+    byday = {d: g for d, g in S.groupby("d", sort=True)}
+    cache[key] = (S, byday)
+    return cache[key]
+
+
+def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
+    """Iron condor on the nearest expiry, entered `sessions_before` weekdays before it. Short
+    strikes one expected move (the at-the-money straddle) from the forward, long wings one more
+    expected move out. Sold at the bid, bought at the ask, held to expiry, settled on the index's
+    average over the last half hour. Returned as bps of the most the trade can lose.
+    `spread_mult` widens every bid-ask spread around its mid, for cost sensitivity only."""
+    if D.snaps.empty:
+        return _finish([])
+    S, byday = _prepared(D, spread_mult)
     day_close = spot.groupby(spot.index.normalize()).last() if (spot := D.spot.close) is not None else None
     spot = D.spot.close
     late = spot[spot.index.time >= time(15, 0)]
@@ -138,7 +152,7 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
     rows, skip = [], {}
     no = lambda why: skip.__setitem__(why, skip.get(why, 0) + 1)
     start = time.fromisoformat(p["entry"])
-    for day, g in S.groupby(S.ts.dt.normalize()):
+    for day, g in byday.items():
         exps = sorted(e for e in g.expiry.unique() if pd.Timestamp(e) >= day)
         if not exps:
             continue
@@ -152,7 +166,7 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
         snap = g[g.ts == g.ts.iloc[0]].assign(mid=lambda x: (x.bid + x.ask) / 2, assumed=lambda x: x.assumed.astype(float))
         c = snap.pivot_table(index="strike", columns="right", values=["bid", "ask", "mid", "assumed"])
         if exp not in settle.index:
-            x_par = _parity_settle(S, exp)
+            x_par = _parity_settle(byday, exp)
             if x_par is None:
                 no("Expiry not settled yet, or no index prices on expiry day")
                 continue
@@ -211,7 +225,7 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
         row.update(_greeks(g.ts.iloc[0], exp, fwd, [(sc, "CE", -1, q("mid", sc, "CE")), (lc, "CE", 1, q("mid", lc, "CE")),
                                                     (sp, "PE", -1, q("mid", sp, "PE")), (lp, "PE", 1, q("mid", lp, "PE"))], qty))
         row["iv_entry"] = iv0
-        row["iv_next"] = _iv_next(S, day, exp)
+        row["iv_next"] = _iv_next(byday, day, exp)
         prev = day_close[day_close.index < day]
         row["trend_before"] = float(prev.iloc[-1] / prev.iloc[-6] - 1) if len(prev) >= 6 else None
         rows.append(row)
@@ -224,11 +238,14 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
     return out
 
 
-def _parity_settle(S, exp):
+def _parity_settle(byday, exp):
     """Index level on expiry day from the options themselves (put-call parity on the expiring series,
     median over snapshots from 15:00), for history where index bars are not stored."""
     d = pd.Timestamp(exp)
-    x = S[(S.ts.dt.normalize() == d) & (S.ts.dt.time >= time(15, 0)) & (pd.to_datetime(S.expiry) == d)]
+    x = byday.get(d)
+    if x is None:
+        return None
+    x = x[(x.ts.dt.time >= time(15, 0)) & (x.exp == d)]
     if x.empty:
         return None
     w = x.assign(mid=(x.bid + x.ask) / 2).pivot_table(index=["ts", "strike"], columns="right", values="mid").dropna()
@@ -244,21 +261,16 @@ def put_spread(D: Data, p: dict) -> pd.DataFrame:
     on that cycle's next expiry. Short put one expected move (the at-the-money straddle) below the forward,
     long put one more expected move below. Sold at the bid, bought at the ask; one lot per order. Returned
     as bps of the most the trade can lose."""
-    S = D.snaps
-    if S.empty:
+    if D.snaps.empty:
         return _finish([])
-    quoted = S.bid.gt(0) & S.ask.gt(0) & S.ask.ge(S.bid)
-    traded = ~quoted & S.ltp.gt(0) & S.bid.isna() & S.ask.isna()
-    half = np.maximum(ASSUMED_HALF[0], ASSUMED_HALF[1] * S.ltp)
-    S = S.assign(assumed=traded, bid=S.bid.where(quoted, S.ltp - half), ask=S.ask.where(quoted, S.ltp + half))[quoted | traded]
-    S = S.assign(exp=pd.to_datetime(S.expiry))
+    S, byday = _prepared(D)
     spot = D.spot.close
     late = spot[spot.index.time >= time(15, 0)]
     settle = late.groupby(late.index.normalize()).mean()
     allexp = pd.Series(sorted(S.exp.unique()))
     cycle = allexp if p["cycle"] == "weekly" else allexp.groupby(allexp.dt.to_period("M")).max().reset_index(drop=True)
     cycle = cycle.sort_values().to_numpy()
-    days = np.array(sorted(S.ts.dt.normalize().unique()))
+    days = np.array(list(byday))
     start = time.fromisoformat(p["entry"])
     rows, skip = [], {}
     no = lambda why: skip.__setitem__(why, skip.get(why, 0) + 1)
@@ -270,7 +282,8 @@ def put_spread(D: Data, p: dict) -> pd.DataFrame:
         if day >= pd.Timestamp(nxt):
             continue
         exp = pd.Timestamp(nxt)
-        g = S[(S.ts.dt.normalize() == day) & (S.exp == exp) & (S.ts.dt.time >= start)]
+        g = byday[day]
+        g = g[(g.exp == exp) & (g.ts.dt.time >= start)]
         if g.empty or (g.ts.iloc[0] - day.replace(hour=start.hour, minute=start.minute)) > pd.Timedelta(minutes=20):
             no("No chain quote near the entry time")
             continue
@@ -284,7 +297,7 @@ def put_spread(D: Data, p: dict) -> pd.DataFrame:
             no("Calls or puts missing")
             continue
         if exp not in settle.index:
-            x_par = _parity_settle(S, exp)
+            x_par = _parity_settle(byday, exp)
             if x_par is None:
                 no("Expiry not settled yet, or no index prices on expiry day")
                 continue
@@ -355,15 +368,21 @@ def _atm_iv(chain, k0, fwd, ts, exp):
     return float(np.nanmean(ivs)) if not np.isnan(ivs).all() else None
 
 
-def _iv_next(S, day, exp):
+def _iv_next(byday, day, exp):
     """At-the-money implied volatility at the last snapshot of the session after entry, same expiry."""
-    later = S[(S.ts.dt.normalize() > day) & (S.ts.dt.normalize() < pd.Timestamp(exp)) & (S.expiry == pd.Timestamp(exp).date())]
-    if later.empty:
-        later = S[(S.ts.dt.normalize() > day) & (S.ts.dt.normalize() < pd.Timestamp(exp)) & (pd.to_datetime(S.expiry) == pd.Timestamp(exp))]
-    if later.empty:
+    exp = pd.Timestamp(exp)
+    later = None
+    for d, g in byday.items():
+        if day < d < exp:
+            g = g[g.exp == exp]
+            if len(g):
+                later = g
+                break
+        elif d >= exp:
+            break
+    if later is None:
         return None
-    d = later.ts.dt.normalize().min()
-    snap = later[later.ts == later[later.ts.dt.normalize() == d].ts.max()]
+    snap = later[later.ts == later.ts.max()]
     c = snap.assign(mid=(snap.bid + snap.ask) / 2).pivot_table(index="strike", columns="right", values="mid").dropna()
     if c.empty or "CE" not in c or "PE" not in c:
         return None
