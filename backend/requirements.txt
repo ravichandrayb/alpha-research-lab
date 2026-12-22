@@ -10,5 +10,6 @@ hmmlearn>=0.3.3
 pyyaml>=6.0
 python-dotenv>=1.0.0
 kiteconnect>=5.0.0
+fyers-apiv3>=3.1.0
 pyarrow>=16.0
 pytest>=8.0.0

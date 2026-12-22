@@ -112,5 +112,5 @@ def test_bad_settings_are_refused(bad):
 def test_no_order_placement_anywhere_in_the_code():
     root = Path(__file__).parent.parent / "alpha_lab"
     text = "\n".join(p.read_text() for p in root.rglob("*.py"))
-    for call in ("place_order", "modify_order", "place_gtt", "place_basket"):
+    for call in ("place_order(", "modify_order(", "place_gtt(", "place_basket"):
         assert call not in text

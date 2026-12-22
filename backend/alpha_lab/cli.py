@@ -120,6 +120,13 @@ def main(argv=None):
         q.add_argument("--dayfirst", action="store_true", help="dates are DD-MM-YYYY")
     c = sub.add_parser("collect", help="fetch recent futures and spot bars from Kite")
     c.add_argument("--days", type=int, default=60), c.add_argument("--symbols", nargs="+", default=list(SYMBOLS), choices=SYMBOLS)
+    fy = sub.add_parser("fyers-history", help="back-fill 5-minute index, futures and (optionally) option history from FYERS")
+    fy.add_argument("--symbols", nargs="+", default=["NIFTY", "BANKNIFTY"], choices=SYMBOLS)
+    fy.add_argument("--from", dest="start", help="first date (default: two years ago)")
+    fy.add_argument("--to", dest="end", help="last date (default: yesterday)")
+    fy.add_argument("--options", action="store_true", help="also near-the-money option candles with IV (needs FYERS Prime)")
+    fy.add_argument("--strikes", type=int, default=10, help="strikes either side of the index range (with --options)")
+    sub.add_parser("fyers-login", help="sign in to FYERS and save today's access token")
     v = sub.add_parser("live", help="collect and paper trade through the session")
     v.add_argument("--symbols", nargs="+", default=["NIFTY", "BANKNIFTY"], choices=SYMBOLS), v.add_argument("--once", action="store_true")
     d = sub.add_parser("discover", help="run a discovery job now")
@@ -167,6 +174,22 @@ def main(argv=None):
         col = Collector(connect(), S)
         for sym in a.symbols:
             print(sym, json.dumps(col.collect_bars(sym, now_ist(), a.days)))
+    elif a.cmd == "fyers-login":
+        from .data.fyers import login
+        f = Path(__file__).parent.parent / ".env"
+        f.touch(mode=0o600, exist_ok=True)
+        login(f)
+    elif a.cmd == "fyers-history":
+        from datetime import date
+        from .data.fyers import Backfill, QuotaReached, connect
+        end = date.fromisoformat(a.end) if a.end else date.today() - timedelta(days=1)
+        start = date.fromisoformat(a.start) if a.start else end - timedelta(days=730)
+        bf = Backfill(connect(), S)
+        for sym in a.symbols:
+            try:
+                print(sym, json.dumps(bf.run(sym, start, end, a.options, a.strikes)))
+            except QuotaReached as e:
+                sys.exit(f"{e}\nEverything fetched so far is saved. Run the same command tomorrow to carry on from here.")
     elif a.cmd == "live":
         live_loop(S, a.symbols, a.once)
     elif a.cmd == "discover":
@@ -211,5 +234,7 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
+    except KeyboardInterrupt:
+        sys.exit("Stopped. Everything fetched so far is saved.")
     except (ValueError, FileNotFoundError) as e:
         sys.exit(f"Error: {e}")
