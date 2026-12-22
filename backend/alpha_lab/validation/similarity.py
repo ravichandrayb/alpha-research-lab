@@ -52,9 +52,8 @@ def features_of(spec) -> set:
     return {f for t in spec["terms"] for f in (t["model"]["features"] if "state" in t else [t["f"]])}
 
 
-def families(specs: list[dict], trades: list, leads_by: list[float]) -> dict:
-    """`trades[i]` has `.ts` (entry times) and `.gross` for candidate i on the discovery period."""
-    n = len(specs)
+def linker(specs: list[dict], trades: list):
+    """link(i, j) -> (similar, measurements), on the trades given (discovery only)."""
     daily = []
     for t in trades:
         s = pd.Series(t.gross, index=pd.DatetimeIndex(t.ts).normalize()).groupby(level=0).sum() if len(t.ts) else pd.Series(dtype=float)
@@ -77,6 +76,13 @@ def families(specs: list[dict], trades: list, leads_by: list[float]) -> dict:
         ok = specs[i]["direction"] == specs[j]["direction"] and (cond >= LINK_CONDITIONS or overlap >= LINK_OVERLAP or c >= LINK_CORR)
         return ok, {"a": i, "b": j, "conditions": cond, "overlap": overlap, "correlation": c}
 
+    return link
+
+
+def families(specs: list[dict], trades: list, leads_by: list[float]) -> dict:
+    """`trades[i]` has `.ts` (entry times) and `.gross` for candidate i on the discovery period."""
+    n = len(specs)
+    link = linker(specs, trades)
     groups: dict[int, list[int]] = {}
     pairs = []
     for i in sorted(range(n), key=lambda i: -leads_by[i]):

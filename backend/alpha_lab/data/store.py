@@ -156,6 +156,22 @@ def load_dataset(session, symbol: str, peer: str, start=None, end=None) -> Datas
     return Dataset(symbol, fut.drop(columns="source"), chain, peer_df.drop(columns="source"), sources)
 
 
+def drop_short_sessions(ds: Dataset, min_bars: int) -> tuple[Dataset, list]:
+    """Set aside special sessions (Diwali Muhurat trading, emergency half days): an hour of thin
+    trading is not comparable with a normal session and distorts day-level characteristics."""
+    if min_bars <= 0 or ds.fut.empty:
+        return ds, []
+    day = ds.fut.index.normalize()
+    n = pd.Series(1, index=ds.fut.index).groupby(day).sum()
+    short = n[n < min_bars].index
+    if not len(short):
+        return ds, []
+    keep = ~day.isin(short)
+    peer = ds.peer[~ds.peer.index.normalize().isin(short)] if len(ds.peer) else ds.peer
+    chain = ds.chain[~ds.chain.index.normalize().isin(short)] if len(ds.chain) else ds.chain
+    return Dataset(ds.symbol, ds.fut[keep], chain, peer, ds.sources), [{"day": str(d.date()), "bars": int(n[d])} for d in short]
+
+
 def coverage(session) -> list[dict]:
     """What is stored, for the CLI and dashboard."""
     out = []

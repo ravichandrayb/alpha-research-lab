@@ -16,7 +16,7 @@ import pandas as pd
 from sqlalchemy import select
 
 from .config import PEER, SYMBOLS, ResearchConfig
-from .data.store import DataError, load_dataset
+from .data.store import DataError, drop_short_sessions, load_dataset
 from .db import Hypothesis, Job, Observation, now_ist
 from .features.engine import WARMUP_SESSIONS, compute
 from .execution import CostModel
@@ -55,7 +55,7 @@ def keep(session, hypothesis_id: int, note: str = "") -> Observation:
 
 
 def _test(session, symbol, rule, cfg, start, end, sessions_from=None, learn_frac=None) -> dict:
-    ds = load_dataset(session, symbol, PEER[symbol], start, end)
+    ds, _ = drop_short_sessions(load_dataset(session, symbol, PEER[symbol], start, end), cfg.min_session_bars)
     feats = compute(ds)
     if learn_frac:
         # Another index: learn the cut-offs on its own discovery period, test on the rest.
