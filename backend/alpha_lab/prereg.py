@@ -31,7 +31,7 @@ from sqlalchemy import func, select
 
 from . import costs
 from .config import ResearchConfig
-from .data.options import mid_price
+from .data.options import black76, implied_vol, mid_price, years_to_expiry
 from .data.store import load_bars, load_snapshots
 from .db import HoldoutLook, Registration, now_ist
 from .features.engine import WARMUP_SESSIONS
@@ -113,11 +113,12 @@ def gap_fade(D: Data, p: dict) -> pd.DataFrame:
     return _finish(rows)
 
 
-def premium_sell(D: Data, p: dict) -> pd.DataFrame:
+def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
     """Iron condor on the nearest expiry, entered `sessions_before` weekdays before it. Short
     strikes one expected move (the at-the-money straddle) from the forward, long wings one more
     expected move out. Sold at the bid, bought at the ask, held to expiry, settled on the index's
-    average over the last half hour. Returned as bps of the most the trade can lose."""
+    average over the last half hour. Returned as bps of the most the trade can lose.
+    `spread_mult` widens every bid-ask spread around its mid, for cost sensitivity only."""
     S = D.snaps
     if S.empty:
         return _finish([])
@@ -126,6 +127,10 @@ def premium_sell(D: Data, p: dict) -> pd.DataFrame:
     half = np.maximum(ASSUMED_HALF[0], ASSUMED_HALF[1] * S.ltp)
     S = S.assign(assumed=traded, bid=S.bid.where(quoted, S.ltp - half), ask=S.ask.where(quoted, S.ltp + half))
     S = S[quoted | traded]                                    # no usable price, no trade
+    if spread_mult != 1.0:
+        mid0 = (S.bid + S.ask) / 2
+        S = S.assign(bid=mid0 - (mid0 - S.bid) * spread_mult, ask=mid0 + (S.ask - mid0) * spread_mult)
+    day_close = spot.groupby(spot.index.normalize()).last() if (spot := D.spot.close) is not None else None
     spot = D.spot.close
     late = spot[spot.index.time >= time(15, 0)]
     settle = late.groupby(late.index.normalize()).mean()
@@ -187,11 +192,66 @@ def premium_sell(D: Data, p: dict) -> pd.DataFrame:
         gross = (credit_mid - pay) / risk * 1e4
         net = (credit - pay - charges / qty) / risk * 1e4
         assumed = any(float(c.loc[k, ("assumed", r)]) > 0 for k, r in ((sc, "CE"), (sp, "PE"), (lc, "CE"), (lp, "PE")))
-        rows.append({"day": day, "end": exp, "gross": gross, "cost": gross - net, "credit": credit, "width": width, "assumed_spread": assumed,
-                     "short_call": sc, "short_put": sp, "settle": x, "position": -1})
+        row = {"day": day, "end": exp, "gross": gross, "cost": gross - net, "credit": credit, "width": width, "assumed_spread": assumed,
+               "short_call": sc, "short_put": sp, "long_call": lc, "long_put": lp, "settle": x, "position": -1,
+               "entry_ts": g.ts.iloc[0], "fwd": float(fwd), "em": float(em / p["short_em"]), "credit_mid": credit_mid, "risk": risk,
+               "payout": pay, "qty": qty}
+        row.update(_greeks(g.ts.iloc[0], exp, fwd, [(sc, "CE", -1, q("mid", sc, "CE")), (lc, "CE", 1, q("mid", lc, "CE")),
+                                                    (sp, "PE", -1, q("mid", sp, "PE")), (lp, "PE", 1, q("mid", lp, "PE"))], qty))
+        row["iv_entry"] = _atm_iv(both, k0, fwd, g.ts.iloc[0], exp)
+        row["iv_next"] = _iv_next(S, day, exp)
+        prev = day_close[day_close.index < day]
+        row["trend_before"] = float(prev.iloc[-1] / prev.iloc[-6] - 1) if len(prev) >= 6 else None
+        rows.append(row)
     out = _finish(rows)
     out.attrs["skipped"] = skip
     return out
+
+
+def _tyears(ts, exp):
+    return float(years_to_expiry(pd.Series([ts]), pd.Series([exp])).iloc[0])
+
+
+def _greeks(ts, exp, fwd, legs, qty) -> dict:
+    """Position theta (per calendar day), vega (per volatility point) and the cost of a 1% move either
+    way, in rupees per lot, from Black-76 with each leg's own implied volatility. Long is +1, short -1."""
+    t = _tyears(ts, exp)
+    if t <= 0:
+        return {}
+    k = np.array([l[0] for l in legs], float)
+    call = np.array([l[1] == "CE" for l in legs])
+    sign = np.array([l[2] for l in legs], float)
+    iv = implied_vol(np.array([l[3] for l in legs], float), fwd, k, t, call)
+    if np.isnan(iv).any():
+        return {"theta_day": None, "vega_pt": None, "move_1pct": None}
+    V = lambda F=fwd, tt=t, vol=iv: float((sign * black76(F, k, tt, vol, call)).sum()) * qty
+    v0 = V()
+    return {"theta_day": V(tt=max(t - 1 / 365, 1e-9)) - v0, "vega_pt": V(vol=iv + .01) - v0,
+            "move_1pct": (V(F=fwd * 1.01) + V(F=fwd * .99)) / 2 - v0}
+
+
+def _atm_iv(chain, k0, fwd, ts, exp):
+    t = _tyears(ts, exp)
+    ivs = implied_vol(np.array([chain.loc[k0, ("mid", "CE")], chain.loc[k0, ("mid", "PE")]]), fwd, k0, t, np.array([True, False]))
+    return float(np.nanmean(ivs)) if not np.isnan(ivs).all() else None
+
+
+def _iv_next(S, day, exp):
+    """At-the-money implied volatility at the last snapshot of the session after entry, same expiry."""
+    later = S[(S.ts.dt.normalize() > day) & (S.ts.dt.normalize() < pd.Timestamp(exp)) & (S.expiry == pd.Timestamp(exp).date())]
+    if later.empty:
+        later = S[(S.ts.dt.normalize() > day) & (S.ts.dt.normalize() < pd.Timestamp(exp)) & (pd.to_datetime(S.expiry) == pd.Timestamp(exp))]
+    if later.empty:
+        return None
+    d = later.ts.dt.normalize().min()
+    snap = later[later.ts == later[later.ts.dt.normalize() == d].ts.max()]
+    c = snap.assign(mid=(snap.bid + snap.ask) / 2).pivot_table(index="strike", columns="right", values="mid").dropna()
+    if c.empty or "CE" not in c or "PE" not in c:
+        return None
+    k0 = (c.CE - c.PE).abs().idxmin()
+    fwd = k0 + c.loc[k0, "CE"] - c.loc[k0, "PE"]
+    ch = pd.DataFrame({("mid", "CE"): c.CE, ("mid", "PE"): c.PE})
+    return _atm_iv(ch, k0, fwd, snap.ts.iloc[0], exp)
 
 
 def _finish(rows) -> pd.DataFrame:
@@ -441,3 +501,118 @@ def format_report(d: dict) -> str:
         L.append("")
     L.append("Every registration counts in the false-discovery correction for good, including ones with too little data.")
     return "\n".join(L)
+
+
+# ---------------------------------------------------------------- premium-selling diagnostics
+def condor_diagnostics(session, symbol: str, cfg: ResearchConfig | None = None) -> dict:
+    """Where the condors' result came from, on development (and forward) data only. Descriptive: it
+    changes no setting and opens no holdout. Per trade: implied against realised move, premium against
+    payout, entry Greeks, the change in implied volatility, and results by market regime and by cost."""
+    cfg = cfg or ResearchConfig(symbol=symbol)
+    r = session.scalar(select(Registration).where(Registration.symbol == symbol, Registration.key == "premium_sell").order_by(Registration.id))
+    if r is None:
+        raise ValueError(f"premium_sell is not registered for {symbol}.")
+    D = load_data(session, symbol, cfg, True)
+    a, b = r.periods["development"]
+    keep = lambda t: pd.concat([_slice(t, a, b).assign(period="development"),
+                                _slice(t, r.periods["forward_from"], "2100-01-01").assign(period="forward")])
+    t = keep(premium_sell(D, r.params))
+    if t.empty:
+        return {"symbol": symbol, "trades": 0}
+    t = t.assign(premium=t.credit_mid * t.qty, max_loss=t.risk * t.qty, payout_rs=t.payout * t.qty,
+                 net_rs=t.net / 1e4 * t.risk * t.qty, gross_rs=t.gross / 1e4 * t.risk * t.qty,
+                 move=t.settle - t.fwd)
+    t["ratio"] = t.move.abs() / t.em
+    t["iv_change"] = t.iv_next / t.iv_entry - 1
+    per = []
+    for x in t.itertuples():
+        per.append({"entry": str(x.entry_ts), "expiry": str(pd.Timestamp(x.end).date()), "forward": x.fwd, "implied_move": x.em, "move": x.move,
+                    "ratio": x.ratio, "strikes": [x.long_put, x.short_put, x.short_call, x.long_call], "premium": x.premium, "max_loss": x.max_loss,
+                    "payout": x.payout_rs, "theta_day": x.theta_day, "vega_pt": x.vega_pt, "move_1pct": x.move_1pct,
+                    "iv_entry": x.iv_entry, "iv_next": x.iv_next, "gross": x.gross_rs, "net": x.net_rs, "net_bps": x.net, "period": x.period})
+    # A. implied against realised
+    bands = pd.cut(t.ratio, [0, .5, 1, 1.5, np.inf], labels=["under 0.5", "0.5 to 1", "1 to 1.5", "over 1.5"], right=False)
+    ratio = {str(k): {"trades": int(len(g)), "net": float(g.net_rs.sum())} for k, g in t.groupby(bands, observed=False)}
+    # B. theta against what happened
+    theta = {"premium": float(t.premium.sum()), "payout": float(t.payout_rs.sum()), "gross": float(t.gross_rs.sum()),
+             "net": float(t.net_rs.sum()), "costs": float((t.gross_rs - t.net_rs).sum()),
+             "theta_day": float(t.theta_day.mean()) if t.theta_day.notna().any() else None,
+             "move_1pct": float(t.move_1pct.mean()) if t.move_1pct.notna().any() else None,
+             "vega_pt": float(t.vega_pt.mean()) if t.vega_pt.notna().any() else None}
+    # C. tail compensation
+    los = t[t.net_rs <= 0]
+    tail = {"losing": int(len(los)), "premium_all": float(t.premium.sum()), "payout_losing": float(los.payout_rs.sum()),
+            "worst": float(t.net_rs.min()), "avg_premium": float(t.premium.mean()),
+            "worst_in_weeks": float(-t.net_rs.min() / t.net_rs[t.net_rs > 0].mean()) if (t.net_rs > 0).any() else None}
+    # Regimes
+    def group(lab):
+        return [{"regime": str(k), "trades": int(len(g)), "net": float(g.net_rs.sum()), "avg": float(g.net_rs.mean()),
+                 "win": float((g.net_rs > 0).mean())} for k, g in t.groupby(lab, observed=True)]
+    during = np.select([t.ratio < .5, t.ratio < 1, t.move > 0], ["Range: stayed within half the implied move", "Moderate: within the implied move",
+                                                                  "Strong rise: beyond the implied move"], "Strong fall: beyond the implied move")
+    ivr = np.select([t.iv_change.isna(), (t.ratio >= 1) & (t.iv_change > .10), t.iv_change > .10, t.iv_change < -.10],
+                    ["Not measured", "Volatility spike: big move and implied volatility up over 10%", "Implied volatility up over 10%",
+                     "Implied volatility down over 10%"], "Implied volatility roughly steady")
+    tb = t.trend_before.astype(float)
+    before = np.select([tb.isna(), tb > .02, tb < -.02], ["Not measured", "Rising over 2% in the 5 sessions before", "Falling over 2% in the 5 sessions before"],
+                       "Flat before entry")
+    regimes = {"during": group(during), "volatility": group(ivr), "before": group(before)}
+    # Costs
+    sens = []
+    for m in (1.0, 2.0, 3.0):
+        x = keep(premium_sell(D, r.params, spread_mult=m)) if m != 1.0 else t
+        dev = x[x.period == "development"]
+        mm, tt, _ = daily_t(dev.net.to_numpy(float), pd.DatetimeIndex(dev.day).to_numpy()) if len(dev) else (None, None, 0)
+        sens.append({"spread": m, "trades": int(len(dev)), "net_bps": mm, "t": tt,
+                     "net_rs": float((dev.net / 1e4 * dev.risk * dev.qty).sum()) if len(dev) else None})
+    return {"symbol": symbol, "registration": r.id, "trades": int(len(t)), "periods": r.periods, "per_trade": per, "ratio": ratio,
+            "ratio_mean": float(t.ratio.mean()), "ratio_median": float(t.ratio.median()), "within": float((t.ratio < 1).mean()),
+            "implied_mean": float(t.em.mean()), "realised_mean": float(t.move.abs().mean()), "theta": theta, "tail": tail,
+            "regimes": regimes, "costs": sens, "assumed_spread": bool(t.assumed_spread.any())}
+
+
+def format_diagnostics(d: dict) -> str:
+    if not d.get("trades"):
+        return f"No premium-selling trades for {d['symbol']} on development or forward data."
+    rs = lambda x: "n/a" if x is None or (isinstance(x, float) and np.isnan(x)) else f"₹{x:,.0f}"
+    th, tl = d["theta"], d["tail"]
+    L = [f"Premium-selling diagnostics, {d['symbol']}: {d['trades']} condors on development and forward data, rupees per lot. "
+         "Settings unchanged; the holdout is not used.", ""]
+    L += ["A. Implied move against realised move (move from entry to settlement, divided by the at-the-money straddle at entry)",
+          f"  Average implied move {d['implied_mean']:,.0f} points; average realised move {d['realised_mean']:,.0f} points. "
+          f"Ratio: mean {d['ratio_mean']:.2f}, median {d['ratio_median']:.2f}; within the implied move {d['within']:.0%} of the time.",
+          f"  {'Ratio':<11}{'Trades':>7}{'Net':>12}"]
+    for k, v in d["ratio"].items():
+        L.append(f"  {k:<11}{v['trades']:>7}{rs(v['net']):>12}")
+    L += ["  The short strikes sit one straddle out, about 0.8 standard deviations, so a ratio near 1 or above reaches them.", "",
+          "B. Is theta paying?",
+          f"  Premium collected at mid {rs(th['premium'])}. Paid out at expiry {rs(th['payout'])}. Before costs {rs(th['gross'])}; "
+          f"costs and spread {rs(th['costs'])}; net {rs(th['net'])}.",
+          f"  If the index had finished where it started, every condor would have kept its whole premium: that is the theta side. "
+          f"The payout is what movement took back.",
+          f"  At entry, on average: theta {rs(th['theta_day'])} a day; a 1% move either way costs {rs(-th['move_1pct'] if th['move_1pct'] is not None else None)}; "
+          f"one volatility point costs {rs(-th['vega_pt'] if th['vega_pt'] is not None else None)}.", "",
+          "C. Tail compensation",
+          f"  {tl['losing']} losing trades paid out {rs(tl['payout_losing'])}, against {rs(tl['premium_all'])} premium collected on all trades.",
+          f"  Average premium {rs(tl['avg_premium'])}; worst trade {rs(tl['worst'])}, equal to about "
+          f"{tl['worst_in_weeks']:.0f} average winning trades." if tl["worst_in_weeks"] else "", ""]
+    L.append("D. Results by market regime")
+    for name, rows in (("During the trade", d["regimes"]["during"]), ("Implied volatility, entry to the next session", d["regimes"]["volatility"]),
+                       ("Before entry", d["regimes"]["before"])):
+        L.append(f"  {name}:")
+        for x in rows:
+            L.append(f"    {x['regime']:<62}{x['trades']:>4} trades {rs(x['net']):>10} total, {rs(x['avg']):>8} each, win {x['win']:.0%}")
+    L += ["", "E. Costs (development)" + (" — spreads are assumed: the data has no bid or ask" if d["assumed_spread"] else ""),
+          f"  {'Spread':<10}{'Trades':>7}{'Net bps of max loss':>21}{'t':>7}{'Net':>12}"]
+    for c in d["costs"]:
+        L.append(f"  {c['spread']:.0f}x{'':<8}{c['trades']:>7}{'n/a' if c['net_bps'] is None else format(c['net_bps'], '+.0f'):>21}"
+                 f"{'n/a' if c['t'] is None else format(c['t'], '+.2f'):>7}{rs(c['net_rs']):>12}")
+    L += ["", "Per trade:", f"  {'Entry':<17}{'Implied':>8}{'Moved':>8}{'Ratio':>6}{'Premium':>9}{'Max loss':>10}{'Payout':>9}{'Theta/day':>10}"
+          f"{'IV in':>7}{'IV next':>8}{'Net':>9}"]
+    for x in d["per_trade"]:
+        iv = lambda v: "  n/a" if v is None or (isinstance(v, float) and np.isnan(v)) else f"{v:.0%}"
+        L.append(f"  {x['entry'][:16]:<17}{x['implied_move']:>8,.0f}{x['move']:>+8,.0f}{x['ratio']:>6.2f}{x['premium']:>9,.0f}{x['max_loss']:>10,.0f}"
+                 f"{x['payout']:>9,.0f}{(x['theta_day'] or 0):>10,.0f}{iv(x['iv_entry']):>7}{iv(x['iv_next']):>8}{x['net']:>+9,.0f}"
+                 + ("  forward" if x["period"] == "forward" else ""))
+    L.append("\nThese describe the registered test's trades. A setting suggested by them is a new registration, judged only on unseen data.")
+    return "\n".join(l for l in L if l is not None)

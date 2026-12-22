@@ -135,3 +135,21 @@ def test_gfdl_files_import_and_price_from_last_trades(tmp_path):
         D = prereg.load_data(s, "NIFTY", prereg.ResearchConfig(symbol="NIFTY"), True)
     t = prereg.premium_sell(D, {"sessions_before": 2, "entry": "10:00", "short_em": .6, "wing_em": .4})
     assert len(t) >= 2 and t.assumed_spread.all() and (t.cost > 0).all()
+
+
+def test_condor_diagnostics_add_up_and_never_use_the_holdout(S):
+    with S() as s:
+        prereg.register(s, "BANKNIFTY", "premium_sell", {"sessions_before": 2, "entry": "10:00", "short_em": .6, "wing_em": .4})
+        d = prereg.condor_diagnostics(s, "BANKNIFTY")
+        r = s.scalar(select(Registration).where(Registration.symbol == "BANKNIFTY", Registration.key == "premium_sell").order_by(Registration.id))
+    assert d["trades"] > 3
+    th = d["theta"]
+    assert th["premium"] - th["payout"] == pytest.approx(th["gross"], rel=1e-6)
+    assert th["gross"] - th["costs"] == pytest.approx(th["net"], rel=1e-6)
+    assert all(x["theta_day"] > 0 for x in d["per_trade"] if x["theta_day"] is not None)    # a short condor gains from time
+    nets = [c["net_rs"] for c in d["costs"]]
+    assert nets[0] > nets[1] > nets[2]                                                          # wider spreads cost more
+    ho = r.periods["holdout"]
+    assert not any(ho[0] <= x["entry"][:10] <= ho[1] for x in d["per_trade"])
+    assert sum(v["trades"] for v in d["ratio"].values()) == d["trades"]
+    assert "Is theta paying?" in prereg.format_diagnostics(d)

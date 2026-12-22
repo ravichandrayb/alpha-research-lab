@@ -233,7 +233,7 @@ def main(argv=None):
     dg = sub.add_parser("diagnose", help="investigate why a job's candidates failed (never opens the holdout)")
     dg.add_argument("--job", type=int, help="job number (default: the latest finished job)")
     rg = sub.add_parser("registered", help="hypotheses written down in advance: list, register, run")
-    rg.add_argument("action", choices=["list", "register", "run"])
+    rg.add_argument("action", choices=["list", "register", "run", "diagnose"])
     rg.add_argument("key", nargs="?", help="hypothesis to register (see: registered list), or 'all'")
     rg.add_argument("--symbol", default="BANKNIFTY", choices=SYMBOLS)
     fa = sub.add_parser("failures", help="why a job's hypotheses failed")
@@ -371,6 +371,8 @@ def main(argv=None):
                     print(f"Registered {k} for {a.symbol} on {r.registered_at:%Y-%m-%d} with settings {r.params}. "
                           f"Development {r.periods['development'][0]} to {r.periods['development'][1]}, holdout {r.periods['holdout'][0]} to "
                           f"{r.periods['holdout'][1]}, forward from {r.periods['forward_from']}. These are now fixed.")
+            elif a.action == "diagnose":
+                print(prereg.format_diagnostics(prereg.condor_diagnostics(s, a.symbol)))
             else:
                 print(prereg.format_report(prereg.run(s, a.symbol)))
     elif a.cmd == "diagnose":
