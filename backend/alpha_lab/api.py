@@ -17,6 +17,7 @@ from .data.store import coverage
 from .db import HoldoutLook, Hypothesis, Job, PaperPosition, Pattern, Strategy, make_session, now_ist
 from .paper import engine as paper
 from .research import create_job
+from .validation import failure
 from .validation.gates import GATES
 
 ORIGINS = {o.strip() for o in os.environ.get(
@@ -170,11 +171,30 @@ def blueprint(sessions=None, launch=None) -> Blueprint:
             items.sort(key=lambda d: (d["status"] != "accepted", -d["passed"], -(d["validation"]["t"] or -99)))
             return jsonify(job=jid, items=items)
 
+    def analysis_input(s, h):
+        job = s.get(Job, h.job_id)
+        return job.config, (job.summary or {}).get("cost_bps")
+
     @bp.get("/candidates/<int:i>")
     def candidate(i):
         with S() as s:
             h = s.get(Hypothesis, i) or abort(404, "No such candidate")
-            return jsonify({**brief(h), "spec": h.spec, "evidence": h.evidence, "created_at": _plain(h.created_at)})
+            cfg, cost = analysis_input(s, h)
+            row = {"status": h.status, "failed_gate": h.failed_gate, "evidence": h.evidence, "discovery": h.discovery}
+            return jsonify({**brief(h), "spec": h.spec, "evidence": h.evidence, "created_at": _plain(h.created_at),
+                            "diagnosis": failure.diagnose(row, cfg, cost)})
+
+    @bp.get("/failures")
+    def failures():
+        with S() as s:
+            jid = latest(s, request.args.get("job", type=int))
+            job = s.get(Job, jid) if jid else None
+            if job is None:
+                return jsonify(job=None, summary=None, items=[])
+            hs = [{"id": h.id, "title": h.title, "engine": h.engine, "status": h.status, "failed_gate": h.failed_gate,
+                   "evidence": h.evidence, "discovery": h.discovery}
+                  for h in s.scalars(select(Hypothesis).where(Hypothesis.job_id == jid).order_by(Hypothesis.id))]
+            return jsonify(job=jid, **failure.job_report(hs, job.config, (job.summary or {}).get("cost_bps")))
 
     def strat(s, st):
         d = _row(st, "id", "hypothesis_id", "version", "symbol", "title", "rule", "structure", "spread_replay", "expectancy", "score", "status",

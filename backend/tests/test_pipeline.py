@@ -80,6 +80,10 @@ def test_api(found):
     items = c.get(f"/api/alpha/candidates?job={i}").json["items"]
     assert items[0]["status"] == "accepted"
     assert c.get(f"/api/alpha/candidates/{items[0]['id']}").json["evidence"]["equity"]
+    rejected = next(x for x in items if x["status"] == "rejected")
+    assert c.get(f"/api/alpha/candidates/{rejected['id']}").json["diagnosis"]["cause_label"]
+    fa = c.get(f"/api/alpha/failures?job={i}").json
+    assert fa["summary"]["failed"] == sum(x["status"] == "rejected" for x in items) and fa["summary"]["headline"]
     assert c.get("/api/alpha/candidates/99999").status_code == 404
     assert c.get("/api/alpha/patterns").json["items"]
     st = c.get("/api/alpha/strategies").json[0]

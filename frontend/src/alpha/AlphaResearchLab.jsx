@@ -2,10 +2,11 @@ import { useState } from 'react'
 import { AlertTriangle } from 'lucide-react'
 import { useData } from './api'
 import Evidence from './Evidence'
+import { Failures } from './Failures'
 import { Candidates, Decay, Jobs, Paper, Patterns, Ranking, Validation } from './screens'
 import { Load } from './ui'
 
-const TABS = [['jobs', 'Discovery jobs'], ['patterns', 'Market patterns'], ['candidates', 'Alpha candidates'], ['validation', 'Validation'],
+const TABS = [['jobs', 'Discovery jobs'], ['patterns', 'Market patterns'], ['candidates', 'Alpha candidates'], ['validation', 'Validation'], ['failures', 'Failure analysis'],
   ['ranking', 'Strategy ranking'], ['decay', 'Decay monitor'], ['paper', 'Paper trading']]
 
 /** Self-contained: render <AlphaResearchLab /> anywhere, including as a tab of the options dashboard. */
@@ -34,6 +35,7 @@ export default function AlphaResearchLab() {
         {tab === 'patterns' && <Patterns job={job} />}
         {tab === 'candidates' && <Candidates job={job} onOpen={setReport} />}
         {tab === 'validation' && <Validation job={job} status={s} onOpen={setReport} />}
+        {tab === 'failures' && <Failures job={job} onOpen={setReport} />}
         {tab === 'ranking' && <Ranking onOpen={setReport} />}
         {tab === 'decay' && <Decay />}
         {tab === 'paper' && <Paper />}
