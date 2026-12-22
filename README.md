@@ -229,7 +229,9 @@ The rules:
 - Each idea states in advance the smallest edge worth having; the report says how many trades it would take to show it.
 - Option entries need a bid and an ask for every leg near the entry time; otherwise there is no trade, and the report counts the reasons.
 
-Option history comes from the live collector (or Fyers Prime), so `premium_sell` will mostly show forward results at first. Daily trend holds positions overnight; paper trading does not take overnight positions yet.
+Option files that name each contract in one ticker, as GFDL's daily `GFDLNFO_OPTIONS_DDMMYYYY.zip` files do (`NIFTY03JUL2522800PE.NFO`), are split into expiry, strike and type automatically, with day-first dates; a folder is read with its subfolders, and other underlyings in the same file are skipped. Without bid and ask, `premium_sell` fills at the last trade less or plus an assumed half-spread (₹0.10 or 0.5% of the price, whichever is larger) and the report counts those trades.
+
+Option history comes from such files, the live collector (or Fyers Prime), so `premium_sell` will mostly show forward results at first. Daily trend holds positions overnight; paper trading does not take overnight positions yet.
 
 ### Research observations
 

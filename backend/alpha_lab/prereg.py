@@ -39,6 +39,9 @@ from .validation.splits import main_split, sessions_of
 from .validation.stats import benjamini_hochberg, daily_t
 
 BLOCKS = 5
+# Files with only traded prices (no bid or ask): fill at the last trade less or plus an assumed
+# half-spread, at least ₹0.10 or 0.5% of the price. Such trades are counted and labelled.
+ASSUMED_HALF = (0.10, 0.005)
 
 
 @dataclass(frozen=True)
@@ -118,7 +121,11 @@ def premium_sell(D: Data, p: dict) -> pd.DataFrame:
     S = D.snaps
     if S.empty:
         return _finish([])
-    S = S[S.bid.gt(0) & S.ask.gt(0) & S.ask.ge(S.bid)]       # no usable quote, no trade
+    quoted = S.bid.gt(0) & S.ask.gt(0) & S.ask.ge(S.bid)
+    traded = ~quoted & S.ltp.gt(0) & S.bid.isna() & S.ask.isna()
+    half = np.maximum(ASSUMED_HALF[0], ASSUMED_HALF[1] * S.ltp)
+    S = S.assign(assumed=traded, bid=S.bid.where(quoted, S.ltp - half), ask=S.ask.where(quoted, S.ltp + half))
+    S = S[quoted | traded]                                    # no usable price, no trade
     spot = D.spot.close
     late = spot[spot.index.time >= time(15, 0)]
     settle = late.groupby(late.index.normalize()).mean()
@@ -136,7 +143,8 @@ def premium_sell(D: Data, p: dict) -> pd.DataFrame:
         if g.empty or (g.ts.iloc[0] - day.replace(hour=start.hour, minute=start.minute)) > pd.Timedelta(minutes=20):
             no("No chain quote near the entry time")
             continue                                          # stale: no chain near the planned entry time
-        c = g[g.ts == g.ts.iloc[0]].assign(mid=lambda x: mid_price(x)).pivot_table(index="strike", columns="right", values=["bid", "ask", "mid"])
+        snap = g[g.ts == g.ts.iloc[0]].assign(mid=lambda x: (x.bid + x.ask) / 2, assumed=lambda x: x.assumed.astype(float))
+        c = snap.pivot_table(index="strike", columns="right", values=["bid", "ask", "mid", "assumed"])
         if exp not in settle.index:
             no("Expiry not settled yet, or no index prices on expiry day")
             continue
@@ -178,7 +186,8 @@ def premium_sell(D: Data, p: dict) -> pd.DataFrame:
         charges += stt * qty * (max(x - lc, 0) + max(lp - x, 0))
         gross = (credit_mid - pay) / risk * 1e4
         net = (credit - pay - charges / qty) / risk * 1e4
-        rows.append({"day": day, "end": exp, "gross": gross, "cost": gross - net, "credit": credit, "width": width,
+        assumed = any(float(c.loc[k, ("assumed", r)]) > 0 for k, r in ((sc, "CE"), (sp, "PE"), (lc, "CE"), (lp, "PE")))
+        rows.append({"day": day, "end": exp, "gross": gross, "cost": gross - net, "credit": credit, "width": width, "assumed_spread": assumed,
                      "short_call": sc, "short_put": sp, "settle": x, "position": -1})
     out = _finish(rows)
     out.attrs["skipped"] = skip
@@ -352,7 +361,9 @@ def run(session, symbol: str, cfg: ResearchConfig | None = None) -> dict:
             status = "Failed on the holdout"
         else:
             status = "Rejected on development data"
-        res = {"skipped": dict(trades[r.id].attrs.get("skipped", {})), "status": status, "development": s, "q": float(q[r.id]), "gates": {k: {"passed": bool(v[0]), "detail": v[1]} for k, v in g.items()},
+        tt = trades[r.id]
+        res = {"skipped": dict(tt.attrs.get("skipped", {})), "status": status,
+               "assumed_spread_trades": int(tt["assumed_spread"].sum()) if "assumed_spread" in tt else 0, "development": s, "q": float(q[r.id]), "gates": {k: {"passed": bool(v[0]), "detail": v[1]} for k, v in g.items()},
                "forward": fwd, "evaluated": now_ist().isoformat(), "edge_for_power": CATALOG[r.key].target}
         r.result = res
         out.append(_view(r))
@@ -407,6 +418,9 @@ def format_report(d: dict) -> str:
                     f"false-discovery rate {res['q']:.3f}" if s.get("trades") else ""))
         for k, g in res.get("gates", {}).items():
             L.append(f"    {'PASS' if g['passed'] else 'FAIL'}  {g['detail']}")
+        if res.get("assumed_spread_trades"):
+            L.append(f"  {res['assumed_spread_trades']} trades were priced from last trades with an assumed half-spread of "
+                     f"₹{ASSUMED_HALF[0]:.2f} or {ASSUMED_HALF[1]:.1%} of the price, because the data has no bid or ask.")
         if res.get("skipped"):
             L.append("  Entries skipped: " + "; ".join(f"{k} ({n})" for k, n in res["skipped"].items()) + ".")
         if s.get("detectable") is not None:
