@@ -334,7 +334,7 @@ def put_spread(D: Data, p: dict) -> pd.DataFrame:
                      "short_put": sp, "long_put": lp, "settle": x, "position": -1, "entry_ts": g.ts.iloc[0], "fwd": float(fwd),
                      "em": float(em), "credit_mid": credit_mid, "risk": risk, "payout": pay, "qty": qty,
                      "spread_rs": (credit_mid - credit) * qty, **{f"{k}_rs": v for k, v in parts.items()},
-                     "iv_entry": _atm_iv(both, k0, fwd, g.ts.iloc[0], exp)})
+                     "iv_entry": _atm_iv(both, k0, fwd, g.ts.iloc[0], exp), "sp_mid": q("mid", sp), "lp_mid": q("mid", lp)})
     out = _finish(rows)
     out.attrs["skipped"] = skip
     return out
@@ -883,3 +883,102 @@ def format_diagnostics(d: dict) -> str:
                  + ("  forward" if x["period"] == "forward" else ""))
     L.append("\nThese describe the registered test's trades. A setting suggested by them is a new registration, judged only on unseen data.")
     return "\n".join(l for l in L if l is not None)
+
+
+
+# ---------------------------------------------------------------- put spreads against their market exposure
+def _put_delta(fwd, k, mid, t):
+    """Black-76 delta of a put from its own implied volatility (a numerical derivative)."""
+    iv = implied_vol(np.array([mid]), fwd, np.array([k]), t, np.array([False]))[0]
+    if np.isnan(iv) or t <= 0:
+        return None
+    h = fwd * 1e-4
+    up, dn = black76(fwd + h, k, t, iv, False), black76(fwd - h, k, t, iv, False)
+    return float((up - dn) / (2 * h))
+
+
+def spread_benchmark(session, symbol: str, key: str = "put_spread_weekly", cfg: ResearchConfig | None = None) -> dict:
+    """How much of a put spread's result is simply market exposure. At entry the spread behaves like a small
+    long futures position (its delta). That position, held unchanged to expiry, is the benchmark; what is
+    left is the part earned from the puts' price. Development and forward data only; descriptive. The
+    benchmark is a measuring stick, not a tradable hedge: it has no costs and needs fractional lots."""
+    from scipy.stats import t as tdist
+    cfg = cfg or ResearchConfig(symbol=symbol)
+    r = session.scalar(select(Registration).where(Registration.symbol == symbol, Registration.key == key).order_by(Registration.id))
+    if r is None:
+        raise ValueError(f"{key} is not registered for {symbol}.")
+    if CATALOG[key].fn is not put_spread:
+        raise ValueError("The market-exposure comparison is for the put spreads.")
+    D = load_data(session, symbol, cfg, True)
+    t = put_spread(D, r.params)
+    a, b = r.periods["development"]
+    t = pd.concat([_slice(t, a, b).assign(period="development"), _slice(t, r.periods["forward_from"], "2100-01-01").assign(period="forward")])
+    if t.empty:
+        return {"symbol": symbol, "key": key, "trades": 0}
+    yrs = [_tyears(e, x) for e, x in zip(t.entry_ts, t.end)]
+    delta = [(-(_put_delta(f, sp, ms, y) or np.nan) + (_put_delta(f, lp, ml, y) or np.nan))
+             for f, sp, lp, ms, ml, y in zip(t.fwd, t.short_put, t.long_put, t.sp_mid, t.lp_mid, yrs)]
+    t = t.assign(delta=delta, move=t.settle - t.fwd)
+    t["market"] = t.delta * t.move / t.risk * 1e4          # bps of the most the trade can lose
+    t["excess"] = t.gross - t.market
+    t["ret"] = t.move / t.fwd * 100
+    dev = t[(t.period == "development") & t.delta.notna()]
+    out = {"symbol": symbol, "key": key, "trades": int(len(dev)), "forward_trades": int((t.period == "forward").sum()),
+           "unmeasured": int(t.delta.isna().sum())}
+    if len(dev) < 5:
+        return out
+    day = pd.DatetimeIndex(dev.day).to_numpy()
+    for col in ("gross", "market", "excess", "net"):
+        m, tt, _ = daily_t(dev[col].to_numpy(float), day)
+        out[col] = {"mean": m, "t": tt}
+    out["excess_net"] = dict(zip(("mean", "t"), daily_t((dev.net - dev.market).to_numpy(float), day)[:2]))
+    out["delta"] = float(dev.delta.mean())
+    out["delta_1pct"] = float((dev.delta * dev.fwd * .01 / dev.risk * 1e4).mean())   # bps of max loss for a 1% rise
+    # Regression of the before-cost result on the market's move over the trade.
+    X = np.c_[np.ones(len(dev)), dev.ret.to_numpy()]
+    y = dev.gross.to_numpy()
+    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+    e = y - X @ beta
+    cov = (e @ e) / (len(y) - 2) * np.linalg.inv(X.T @ X)
+    out["regression"] = {"alpha": float(beta[0]), "alpha_t": float(beta[0] / np.sqrt(cov[0, 0])), "per_pct": float(beta[1]),
+                         "per_pct_t": float(beta[1] / np.sqrt(cov[1, 1])), "r2": float(1 - (e @ e) / ((y - y.mean()) @ (y - y.mean())))}
+    out["index_return"] = float((dev.ret / 100 + 1).prod() - 1)
+    bands = [("Fell over 2%", dev.ret < -2), ("Fell 0-2%", (dev.ret >= -2) & (dev.ret < 0)), ("Rose 0-2%", (dev.ret >= 0) & (dev.ret < 2)),
+             ("Rose over 2%", dev.ret >= 2)]
+    out["by_move"] = [{"move": k, "trades": int(m.sum()), "gross": float(dev.gross[m].mean()) if m.any() else None,
+                       "market": float(dev.market[m].mean()) if m.any() else None, "excess": float(dev.excess[m].mean()) if m.any() else None}
+                      for k, m in bands]
+    yr = dev.assign(y=pd.DatetimeIndex(dev.day).year).groupby("y")
+    out["by_year"] = [{"year": int(k), "trades": int(len(g)), "gross": float(g.gross.mean()), "market": float(g.market.mean()),
+                       "excess": float(g.excess.mean()), "index": float((g.ret / 100 + 1).prod() - 1)} for k, g in yr]
+    return out
+
+
+def format_benchmark(d: dict) -> str:
+    if not d.get("gross"):
+        return f"Not enough {d.get('key')} trades to compare ({d.get('trades', 0)})."
+    f = lambda x, n=1: "n/a" if x is None else f"{x:+.{n}f}"
+    rg = d["regression"]
+    L = [f"{d['key']} against its market exposure, {d['symbol']}: {d['trades']} development trades, bps of the most each trade can lose. "
+         "The holdout is not used.", "",
+         f"  At entry the spread behaves like a long futures position of {d['delta']:.2f} index units per unit: a 1% rise is worth about "
+         f"{d['delta_1pct']:+.0f} bps of the maximum loss. Over these trades the index moved {d['index_return']:+.0%} in total.",
+         "",
+         f"  {'':<38}{'Average':>9}{'t':>7}",
+         f"  {'Before costs':<38}{f(d['gross']['mean']):>9}{f(d['gross']['t'], 2):>7}",
+         f"  {'Market exposure (the benchmark)':<38}{f(d['market']['mean']):>9}{f(d['market']['t'], 2):>7}",
+         f"  {'Beyond the market, before costs':<38}{f(d['excess']['mean']):>9}{f(d['excess']['t'], 2):>7}",
+         f"  {'Beyond the market, after costs':<38}{f(d['excess_net']['mean']):>9}{f(d['excess_net']['t'], 2):>7}",
+         "",
+         f"  Regression of the before-cost result on the index's move: {f(rg['alpha'])} when the index is unchanged (t {f(rg['alpha_t'], 2)}), "
+         f"{f(rg['per_pct'])} for each 1% the index moves (t {f(rg['per_pct_t'], 2)}); the move explains {rg['r2']:.0%} of the variation.",
+         "", f"  {'Index over the trade':<20}{'Trades':>7}{'Before costs':>14}{'Market':>9}{'Beyond':>9}"]
+    for x in d["by_move"]:
+        L.append(f"  {x['move']:<20}{x['trades']:>7}{f(x['gross']):>14}{f(x['market']):>9}{f(x['excess']):>9}")
+    L += ["", f"  {'Year':<8}{'Trades':>7}{'Index':>8}{'Before costs':>14}{'Market':>9}{'Beyond':>9}"]
+    for x in d["by_year"]:
+        L.append(f"  {x['year']:<8}{x['trades']:>7}{x['index']:>+8.0%}{f(x['gross']):>14}{f(x['market']):>9}{f(x['excess']):>9}")
+    L += ["", "  The benchmark holds the entry delta unchanged to expiry and pays no costs; it measures exposure, it is not a tradable hedge."]
+    if d.get("unmeasured"):
+        L.append(f"  {d['unmeasured']} trades had no measurable delta (an implied volatility could not be found) and are left out.")
+    return "\n".join(L)

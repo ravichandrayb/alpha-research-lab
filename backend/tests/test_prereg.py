@@ -324,3 +324,21 @@ def test_stability_periods_cover_history_with_only_option_prices():
     sess = sess.to_numpy()
     s = prereg._summary(t, sess, prereg.ResearchConfig(symbol="NIFTY"), 1.0)
     assert s["blocks_positive"] >= 4
+
+
+def test_put_spread_splits_into_market_exposure_and_the_rest(S, monkeypatch):
+    d0 = prereg.CATALOG["put_spread_monthly"]
+    monkeypatch.setitem(prereg.CATALOG, "ps_test", prereg.Definition("ps_test", "test", "test", "options", "bps", {
+        "cycle": "monthly", "entry": "10:00", "short_em": .25, "wing_em": .2}, prereg.put_spread, 300.0))
+    with S() as s:
+        prereg.register(s, "BANKNIFTY", "ps_test")
+        d = prereg.spread_benchmark(s, "BANKNIFTY", "ps_test")
+    assert d["trades"] >= 5 and d["delta"] > 0 and d["delta_1pct"] > 0           # a short put spread gains when the index rises
+    assert d["gross"]["mean"] == pytest.approx(d["market"]["mean"] + d["excess"]["mean"], abs=1e-6)
+    assert d["regression"]["per_pct"] > 0
+    assert sum(x["trades"] for x in d["by_move"]) == d["trades"]
+    assert "Beyond the market" in prereg.format_benchmark(d)
+    with pytest.raises(ValueError):
+        with S() as s:
+            prereg.spread_benchmark(s, "BANKNIFTY", "premium_sell")
+    assert d0.fn is prereg.put_spread
