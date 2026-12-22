@@ -203,10 +203,10 @@ def read_bhavcopy(df: pd.DataFrame) -> pd.DataFrame:
     return out[["date", "underlying", "expiry", "strike", "right", "ltp", "oi", "volume"]]
 
 
-def import_bhavcopy(session, path, symbol: str, until=None, max_expiries: int = 2, width: float = .12, log=print) -> dict:
+def import_bhavcopy(session, path, symbol: str, until=None, max_expiries: int = 2, width: float = .20, log=print) -> dict:
     """End-of-day option prices from NSE bhavcopies, stamped at 15:30. Only contracts that traded that
-    day are kept (an untraded contract's close is stale), for the two nearest expiries and strikes within
-    `width` of the forward. Days that already have intraday quotes from another source are left alone."""
+    day are kept (an untraded contract's close is stale), for the two nearest expiries and the two nearest
+    monthly expiries (the last expiry of each month), and strikes within `width` of the forward. Days that already have intraday quotes from another source are left alone."""
     from sqlalchemy import func, select
     from ..db import OptionSnapshot
     have = {pd.Timestamp(d).normalize() for (d,) in session.execute(
@@ -225,8 +225,10 @@ def import_bhavcopy(session, path, symbol: str, until=None, max_expiries: int = 
             skipped += 1
             continue
         df = df[pd.to_datetime(df.expiry) >= day]
-        near = sorted(df.expiry.unique())[:max_expiries]
-        df = df[df.expiry.isin(near)]
+        exps = sorted(df.expiry.unique())
+        monthly = sorted(pd.Series(exps).groupby(pd.to_datetime(pd.Series(exps)).dt.to_period("M")).max())
+        near = exps[:max_expiries]
+        df = df[df.expiry.isin(set(near) | set(monthly[:2]))]
         w = df[df.expiry == near[0]].pivot_table(index="strike", columns="right", values="ltp").dropna()
         if w.empty or "CE" not in w or "PE" not in w:
             continue
