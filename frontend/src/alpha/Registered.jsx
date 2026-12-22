@@ -70,6 +70,7 @@ function Registration({ r }) {
       </div>
       <p className="mt-2 text-sm text-slate-400">{r.reason}</p>
       <p className="mt-1 text-xs text-slate-500">Settings: {JSON.stringify(r.params)}. Results in {r.unit}.</p>
+      {r.periods.excluded && <p className="mt-1 text-xs text-amber-300">Never judged on {r.periods.excluded[0]} to {r.periods.excluded[1]}: the sample this idea came from.</p>}
       {res.status && <>
         <div className="mt-3"><Table head={['Period', 'Dates', { label: 'Trades', right: true }, { label: 'Gross', right: true }, { label: 'Costs', right: true }, { label: 'Net', right: true }, { label: 't', right: true }]}>
           <Row name="Development" dates={r.periods.development} x={s} />
@@ -81,6 +82,8 @@ function Registration({ r }) {
             <li key={k} className="flex items-start gap-2"><Badge tone={g.passed ? 'good' : 'bad'}>{g.passed ? 'Pass' : 'Fail'}</Badge><span className="text-slate-300">{g.detail}</span></li>))}
         </ul>
         {h && <p className="mt-2 text-sm text-slate-400">{h.detail}</p>}
+        {s.episodes && <p className="mt-2 text-sm text-slate-400">Volatility episodes (each counts once): {s.episodes.map((e) => `${e.start} to ${e.end}, ${e.trades} trades, ${n1(e.net)}`).join('; ')}</p>}
+        {s.drawdown != null && <p className="mt-1 text-sm text-slate-400">Largest drawdown {n1(s.drawdown)}; worst 3 trades in a row {n1(s.worst_3)}{s.tail_ratio ? `; worst loss = ${s.tail_ratio.toFixed(1)} average wins` : ''}.</p>}
         {s.detectable != null && <p className="mt-2 text-sm text-slate-400">Power: these trades could show a net edge of {s.detectable.toFixed(1)} or more. Showing {res.edge_for_power}, the smallest edge worth having (set in advance), would take about {s.needed_for_edge?.toLocaleString('en-IN')} trades.</p>}
         {res.skipped && Object.keys(res.skipped).length > 0 && <p className="mt-1 text-sm text-slate-500">Entries skipped: {Object.entries(res.skipped).map(([k, n]) => `${k} (${n})`).join('; ')}.</p>}
       </>}
