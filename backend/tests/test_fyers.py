@@ -105,7 +105,7 @@ def test_strike_is_read_from_both_monthly_and_weekly_names(name, expiry, strike)
 
 def test_throttle_keeps_under_fifty_a_minute():
     t, waits = [0.0], []
-    th = F.Throttle(clock=lambda: t[0], sleep=lambda s: (waits.append(s), t.__setitem__(0, t[0] + s)))
+    th = F.Throttle(per_minute=45, gap=.25, clock=lambda: t[0], sleep=lambda s: (waits.append(s), t.__setitem__(0, t[0] + s)))
     for _ in range(100):
         th.wait()
         t[0] += .3
@@ -122,3 +122,11 @@ def test_fyers_wrapper_blocks_everything_but_market_data(name):
 def test_expired_token_is_explained():
     with pytest.raises(F.DataError, match="fyers-login"):
         F._check({"s": "error", "code": -16, "message": "Could not authenticate the user"}, "x")
+
+
+def test_prime_plan_is_faster_but_still_under_its_limit(monkeypatch):
+    monkeypatch.setenv("FYERS_PLAN", "prime")
+    assert F.Throttle().per_minute == 450
+    monkeypatch.setenv("FYERS_PLAN", "gold")
+    with pytest.raises(F.DataError):
+        F.Throttle()

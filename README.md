@@ -59,7 +59,16 @@ What you can get depends on your FYERS plan:
 | Index 5-minute bars | from 2025 | from 2017 |
 | Expired futures and options | last 2 years, **10 requests a day** | from October 2018, no daily cap |
 
-Each expired futures contract takes two requests, so two years of NIFTY and BANKNIFTY futures (about 100 requests) take around ten days on Standard. The command stops cleanly at the daily limit and carries on from where it stopped when run again. On Prime it takes a few minutes.
+On **Prime**, set `FYERS_PLAN=prime` in `backend/.env` so requests go out at Prime's speed, and reach further back:
+
+```bash
+python -m alpha_lab.cli fyers-history --from 2019-01-01                        # index and futures, a few minutes
+python -m alpha_lab.cli fyers-history --from 2024-12-01 --options --strikes 6  # recent option candles with IV
+```
+
+Keep option history to the last couple of years: a job loads every stored option quote into memory, and eight years of weekly NIFTY options would be tens of millions of rows.
+
+On **Standard**, each expired futures contract takes two requests, so two years of NIFTY and BANKNIFTY futures (about 100 requests) take around ten days. The command stops cleanly at the daily limit and carries on from where it stopped when run again.
 
 `--options` also fetches near-the-money option candles with FYERS' IV for each expiry, which feeds the options features. That is thousands of requests, so it needs Prime. FYERS candles carry no bid or ask, so the option-spread check still needs quotes recorded by `live`.
 
