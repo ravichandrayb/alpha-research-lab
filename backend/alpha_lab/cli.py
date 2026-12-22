@@ -232,6 +232,10 @@ def main(argv=None):
     co.add_argument("--hypothesis", type=int, help="also show the spread at this hypothesis's trade times")
     dg = sub.add_parser("diagnose", help="investigate why a job's candidates failed (never opens the holdout)")
     dg.add_argument("--job", type=int, help="job number (default: the latest finished job)")
+    rg = sub.add_parser("registered", help="hypotheses written down in advance: list, register, run")
+    rg.add_argument("action", choices=["list", "register", "run"])
+    rg.add_argument("key", nargs="?", help="hypothesis to register (see: registered list), or 'all'")
+    rg.add_argument("--symbol", default="BANKNIFTY", choices=SYMBOLS)
     fa = sub.add_parser("failures", help="why a job's hypotheses failed")
     fa.add_argument("--job", type=int, help="job number (default: the latest finished job)")
     fa.add_argument("--all", action="store_true", help="list every candidate, not only the summary")
@@ -347,6 +351,28 @@ def main(argv=None):
         from .cost_report import format_report, report
         with S() as s:
             print(format_report(report(s, a.symbol, hypothesis_id=a.hypothesis)))
+    elif a.cmd == "registered":
+        from . import prereg
+        with S() as s:
+            if a.action == "list":
+                d = prereg.listing(s)
+                print("Hypotheses that can be registered:")
+                for c in d["catalog"]:
+                    print(f"  {c['key']:<14} {c['title']} ({c['data']}). {c['reason']}\n  {'':<14} Settings: {c['params']}")
+                print("\nRegistered:" if d["registrations"] else "\nNothing registered yet.")
+                for r in d["registrations"]:
+                    print(f"  {r['id']:>3} {r['symbol']:<10} {r['key']:<14} {r['registered_at'][:10]}  {r['result'].get('status', 'not run yet')}")
+            elif a.action == "register":
+                keys = list(prereg.CATALOG) if a.key == "all" else [a.key]
+                if not a.key:
+                    sys.exit("Name a hypothesis, or 'all': registered register daily_trend --symbol NIFTY")
+                for k in keys:
+                    r = prereg.register(s, a.symbol, k)
+                    print(f"Registered {k} for {a.symbol} on {r.registered_at:%Y-%m-%d} with settings {r.params}. "
+                          f"Development {r.periods['development'][0]} to {r.periods['development'][1]}, holdout {r.periods['holdout'][0]} to "
+                          f"{r.periods['holdout'][1]}, forward from {r.periods['forward_from']}. These are now fixed.")
+            else:
+                print(prereg.format_report(prereg.run(s, a.symbol)))
     elif a.cmd == "diagnose":
         from sqlalchemy import func
         from .diagnosis import format_report, run

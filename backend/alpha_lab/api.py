@@ -164,6 +164,34 @@ def blueprint(sessions=None, launch=None) -> Blueprint:
             s.commit()
             return jsonify(d)
 
+    @bp.get("/registered")
+    def registered():
+        from . import prereg
+        with S() as s:
+            return jsonify(prereg.listing(s, request.args.get("symbol")))
+
+    @bp.post("/registered")
+    def register_hypothesis():
+        from . import prereg
+        body = request.get_json(silent=True) or {}
+        with S() as s:
+            try:
+                # Catalogue settings only: changing settings is a new hypothesis, made deliberately from the command line.
+                r = prereg.register(s, body.get("symbol", "BANKNIFTY"), body.get("key", ""))
+            except ValueError as e:
+                abort(400, str(e))
+            return jsonify({"id": r.id, "signature": r.signature}), 201
+
+    @bp.post("/registered/run")
+    def run_registered():
+        from . import prereg
+        body = request.get_json(silent=True) or {}
+        with S() as s:
+            try:
+                return jsonify(prereg.run(s, body.get("symbol", "BANKNIFTY")))
+            except ValueError as e:
+                abort(400, str(e))
+
     @bp.get("/patterns")
     def patterns():
         with S() as s:
