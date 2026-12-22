@@ -241,6 +241,8 @@ python -m alpha_lab.cli import-bhavcopy ~/Projects/nse-bhavcopy/data --symbol NI
 
 Both the old (`fo02JAN2023bhav.csv.zip`) and UDiFF (`BhavCopy_NSE_FO_0_0_0_YYYYMMDD_F_0000.csv.zip`) formats are read. Only contracts that traded that day are kept, for the two nearest expiries and strikes within 12% of the forward, stamped 15:30; days already holding intraday quotes are left alone.
 
+Option charges are itemised per condor in the report: brokerage (₹20 per order, 4 orders), GST, STT on the sold legs and on exercised wings (0.125% of intrinsic value), exchange and SEBI fees, stamp duty, and the spread. Lot sizes follow each contract's expiry (NIFTY 75 until July 2021, then 50, 25 from May 2024, 75 from January 2025, 65 from January 2026). The headline assumes one lot per order, the most cautious case for fixed brokerage; the report also shows 5 and 10 lots per order.
+
 `registered diagnose --symbol NIFTY` explains the premium-selling result without changing it, on development and forward data only: implied move (the at-the-money straddle) against realised move per trade, premium collected against payout, entry theta, vega and the cost of a 1% move, the change in implied volatility to the next session, results by regime during and before the trade, and results with spreads two and three times the assumption.
 
 Option history comes from such files, the live collector (or Fyers Prime), so `premium_sell` will mostly show forward results at first. Daily trend holds positions overnight; paper trading does not take overnight positions yet.

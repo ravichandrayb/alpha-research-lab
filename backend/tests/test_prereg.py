@@ -247,3 +247,29 @@ def test_unconditional_close_condor_has_no_volatility_filter(S):
         r = prereg.register(s, "NIFTY", "premium_sell_close")
     assert "iv_min" not in r.params and r.params["entry"] == "15:25"
     assert r.periods["development"] == ["2016-01-01", "2023-12-31"] and r.periods["excluded"][0] == "2025-04-01"
+
+
+def test_nifty_lot_sizes_follow_the_contracts_expiry():
+    from datetime import date
+    from alpha_lab import costs
+    lot = lambda d: costs.lot_size_for_expiry("NIFTY", date.fromisoformat(d))
+    assert [lot(d) for d in ("2019-06-27", "2021-07-22", "2021-07-29", "2024-04-25", "2024-05-02", "2024-12-26", "2025-01-02",
+                             "2025-12-30", "2026-01-06")] == [75, 75, 50, 50, 25, 25, 75, 75, 65]
+    b = costs.option_order_breakdown(30.0, 75, "SELL", date(2019, 6, 1))
+    assert b["stt"] == pytest.approx(30 * 75 * .0005) and b["stamp"] == 0 and b["brokerage"] == 20
+    assert sum(b.values()) == pytest.approx(costs.option_order_cost(30.0, 75, "SELL", date(2019, 6, 1)))
+
+
+def test_condor_costs_are_itemised_and_larger_orders_only_cut_brokerage(S):
+    with S() as s:
+        prereg.register(s, "BANKNIFTY", "premium_sell", {"sessions_before": 2, "entry": "10:00", "short_em": .6, "wing_em": .4})
+        out = prereg.run(s, "BANKNIFTY")
+    r = next(x for x in out["registrations"] if x["key"] == "premium_sell" and x["params"]["short_em"] == .6)
+    d = r["result"]["development"]
+    c = d["costs_rs"]
+    assert c["brokerage"] == pytest.approx(80) and c["gst_on_brokerage"] == pytest.approx(14.4)
+    assert c["total"] == pytest.approx(sum(c[k] for k in prereg.COST_ITEMS if k in c))
+    lots = d["lots"]
+    assert lots[0]["net"] == pytest.approx(d["net"]) and lots[0]["net"] < lots[1]["net"] < lots[2]["net"]
+    assert lots[2]["cost"] > 0                                                   # spread and statutory charges remain
+    assert "Lots per order" in prereg.format_report(out)

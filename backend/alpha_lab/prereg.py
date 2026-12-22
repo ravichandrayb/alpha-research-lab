@@ -191,19 +191,23 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
             continue
         x = float(settle[exp])
         pay = max(x - sc, 0) - max(x - lc, 0) + max(sp - x, 0) - max(lp - x, 0)
-        qty = costs.lot_size(D.symbol, day.date())
+        qty = costs.lot_size_for_expiry(D.symbol, exp.date())
         legs = [(q("bid", sc, "CE"), "SELL"), (q("bid", sp, "PE"), "SELL"), (q("ask", lc, "CE"), "BUY"), (q("ask", lp, "PE"), "BUY")]
-        charges = sum(costs.option_order_cost(pr, qty, side, day.date()) for pr, side in legs)
-        # Long legs that finish in the money are exercised; STT on exercise is approximated at the option sell rate.
-        stt = costs._at(costs.SCHEDULE, exp.date())[2]
-        charges += stt * qty * (max(x - lc, 0) + max(lp - x, 0))
+        parts: dict = {}
+        for pr, side in legs:                                  # one lot per order: the cautious case for fixed brokerage
+            for k, v in costs.option_order_breakdown(pr, qty, side, day.date()).items():
+                parts[k] = parts.get(k, 0.0) + v
+        # Long legs that finish in the money are exercised: STT on their intrinsic value, paid by the holder.
+        parts["exercise_stt"] = costs.STT_EXERCISE * qty * (max(x - lc, 0) + max(lp - x, 0))
+        charges = sum(parts.values())
         gross = (credit_mid - pay) / risk * 1e4
         net = (credit - pay - charges / qty) / risk * 1e4
         assumed = any(float(c.loc[k, ("assumed", r)]) > 0 for k, r in ((sc, "CE"), (sp, "PE"), (lc, "CE"), (lp, "PE")))
         row = {"day": day, "end": exp, "gross": gross, "cost": gross - net, "credit": credit, "width": width, "assumed_spread": assumed,
                "short_call": sc, "short_put": sp, "long_call": lc, "long_put": lp, "settle": x, "position": -1,
                "entry_ts": g.ts.iloc[0], "fwd": float(fwd), "em": float(em / p["short_em"]), "credit_mid": credit_mid, "risk": risk,
-               "payout": pay, "qty": qty}
+               "payout": pay, "qty": qty, "spread_rs": (credit_mid - credit) * qty,
+               **{f"{k}_rs": v for k, v in parts.items()}}
         row.update(_greeks(g.ts.iloc[0], exp, fwd, [(sc, "CE", -1, q("mid", sc, "CE")), (lc, "CE", 1, q("mid", lc, "CE")),
                                                     (sp, "PE", -1, q("mid", sp, "PE")), (lp, "PE", 1, q("mid", lp, "PE"))], qty))
         row["iv_entry"] = iv0
@@ -436,6 +440,32 @@ def _summary(t: pd.DataFrame, sessions: np.ndarray, cfg: ResearchConfig, edge: f
     return out
 
 
+COST_ITEMS = ["brokerage", "gst_on_brokerage", "stt", "exercise_stt", "exchange", "gst_on_fees", "stamp", "sebi", "spread"]
+
+
+def _cost_items(t: pd.DataFrame) -> dict:
+    """Average rupees per condor (per lot), item by item, and the total in bps of the most it can lose."""
+    out = {k: float(t[f"{k}_rs"].mean()) for k in COST_ITEMS if f"{k}_rs" in t}
+    total = t[[f"{k}_rs" for k in COST_ITEMS if f"{k}_rs" in t]].sum(axis=1)
+    out["total"] = float(total.mean())
+    out["total_bps"] = float((total / (t.risk * t.qty) * 1e4).mean())
+    out["lot"] = sorted({int(x) for x in t.qty})
+    out["max_loss"] = float((t.risk * t.qty).mean())
+    return out
+
+
+def _lots(t: pd.DataFrame, sessions, cfg, target) -> list:
+    """Brokerage is ₹20 per order whatever its size; with L lots per order each lot carries 1/L of it.
+    One lot per order is the headline; this shows what larger orders would change."""
+    fixed = t.brokerage_rs + t.gst_on_brokerage_rs
+    out = []
+    for L in (1, 5, 10):
+        adj = t.assign(net=t.net + fixed * (1 - 1 / L) / (t.risk * t.qty) * 1e4)
+        x = _summary(adj, sessions, cfg, target)
+        out.append({"lots": L, "net": x.get("net"), "t": x.get("t"), "cost": float((adj.gross - adj.net).mean())})
+    return out
+
+
 def _gates(s: dict, q: float | None, cfg: ResearchConfig) -> dict:
     g = {"trades": (s["trades"] >= cfg.min_trades, f"{s['trades']} trades; at least {cfg.min_trades} needed.")}
     if s["trades"] == 0:
@@ -483,7 +513,11 @@ def run(session, symbol: str, cfg: ResearchConfig | None = None) -> dict:
         trades[r.id] = CATALOG[r.key].fn(D, r.params)
         a, b = r.periods["development"]
         sess = allsess[(allsess >= np.datetime64(a)) & (allsess <= np.datetime64(b))]
-        dev[r.id] = _summary(_slice(trades[r.id], a, b), sess, cfg, CATALOG[r.key].target)
+        dt = _slice(trades[r.id], a, b)
+        dev[r.id] = _summary(dt, sess, cfg, CATALOG[r.key].target)
+        if "brokerage_rs" in dt and len(dt):
+            dev[r.id]["costs_rs"] = _cost_items(dt)
+            dev[r.id]["lots"] = _lots(dt, sess, cfg, CATALOG[r.key].target)
     # One correction across EVERY registration for the symbol, including those with too little data.
     p = np.array([dev[r.id].get("p", 1.0) if dev[r.id]["trades"] >= cfg.min_trades else 1.0 for r in regs])
     q = dict(zip([r.id for r in regs], benjamini_hochberg(p)))
@@ -567,6 +601,14 @@ def format_report(d: dict) -> str:
                     f"false-discovery rate {res['q']:.3f}" if s.get("trades") else ""))
         for k, g in res.get("gates", {}).items():
             L.append(f"    {'PASS' if g['passed'] else 'FAIL'}  {g['detail']}")
+        c = s.get("costs_rs")
+        if c:
+            L.append(f"  Costs per condor, rupees per lot (lot {'/'.join(map(str, c['lot']))}; average maximum loss ₹{c['max_loss']:,.0f}): "
+                     + ", ".join(f"{k.replace('_', ' ')} ₹{c[k]:,.1f}" for k in COST_ITEMS if k in c)
+                     + f". Total ₹{c['total']:,.0f}, {c['total_bps']:.0f} bps of the maximum loss.")
+            L.append("  Lots per order (brokerage is ₹20 an order whatever its size; the headline is 1): "
+                     + "; ".join(f"{x['lots']} lot{'s' if x['lots'] > 1 else ''}: costs {x['cost']:.0f}, net {fx(x['net'])} (t {fx(x['t'], 2)})"
+                                 for x in s.get("lots", [])) + ".")
         if res.get("assumed_spread_trades"):
             L.append(f"  {res['assumed_spread_trades']} trades were priced from last trades with an assumed half-spread of "
                      f"₹{ASSUMED_HALF[0]:.2f} or {ASSUMED_HALF[1]:.1%} of the price, because the data has no bid or ask.")
