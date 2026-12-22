@@ -125,3 +125,73 @@ def test_shortlist_caps_look_alike_candidates():
                         "t_net": 5.0 - .1 * i, "t_gross": 3.0, "t_excess": 2.0, "q_gross": .01, "q_excess": .05} for i in range(n)])
     got = shortlist(sc, proposals, feats, ResearchConfig(shortlist=12, family_cap=2), set())
     assert len(got) == 4 and {10, 11} <= set(got.proposal)
+
+
+# ---------------------------------------------------------------- rebuilt families, regimes, power, variants
+def test_rebuilt_families_match_a_job_built_with_the_corrected_rule(diag):
+    _, _, d = diag
+    b = d["rebuild"]
+    assert b["rebuilt_families"] == b["recorded_families"] and b["moved"] == []
+    assert all(r["direct"] for r in d["dedup"]["variants"])
+    assert all(x["id"] != x["lead"] for x in b["transitive"])
+
+
+def test_power_and_regimes_are_reported_for_every_lead(diag):
+    _, _, d = diag
+    n = len(d["families"]["families"])
+    assert len(d["power"]["leads"]) == n and len(d["regimes"]["leads"]) == n
+    assert d["power"]["edge"] == pytest.approx(d["costs"]["cases"][1]["cost"])
+    assert all(m["kind"] in ("Trending up", "Trending down", "Range") for m in d["regimes"]["months"])
+    text = format_report(d)
+    for part in ("Regime attribution", "Statistical power", "Variants against their lead", "Rebuilt:"):
+        assert part in text
+
+
+def test_planted_effect_is_detectable_and_beats_its_benchmarks(diag):
+    _, _, d = diag
+    best = max(d["regimes"]["leads"], key=lambda r: r.get("gross_t") or -9)
+    assert best["vs_drift_t"] > 1.645 and best["vs_time_of_day_t"] > 1.645
+    p = next(r for r in d["power"]["leads"] if r["lead_id"] == best["lead_id"])
+    assert p["detectable"] < best["gross"]
+
+
+def test_power_needs_more_trades_when_results_are_noisier():
+    from alpha_lab import diagnosis as D
+    days = pd.bdate_range("2026-01-01", periods=200)
+    out = []
+    for sd in (10.0, 40.0):
+        g = np.random.default_rng(1).normal(0, sd, 200)
+        t = pd.DataFrame({"gross": g, "day": days, "period": "validation"})
+        ctx = type("C", (), {"cfg": type("K", (), {"validation_fdr": .10})(), "val": days.to_numpy(), "famno": {1: 1}})()
+        h = type("H", (), {"id": 1})()
+        out.append(D.power(ctx, [h], {1: t}, edge=8.0, families=10)["leads"][0])
+    assert out[1]["needed"] > 10 * out[0]["needed"] and out[1]["detectable"] > out[0]["detectable"]
+
+
+def test_variant_fields_separate_a_copy_from_an_independent_idea():
+    from alpha_lab import diagnosis as D
+    days = pd.bdate_range("2026-01-01", periods=120)
+    rng = np.random.default_rng(4)
+    lead = rng.normal(2, 10, 120)
+    mk = lambda g, off: pd.DataFrame({"ts": days + pd.Timedelta(minutes=off), "day": days, "gross": g, "period": "validation"})
+    A = np.c_[np.ones(120), lead]
+    e = rng.normal(0, 1, 120)
+    e -= A @ np.linalg.lstsq(A, e, rcond=None)[0]       # noise the lead cannot explain, but with no average of its own
+    tr = {1: mk(lead, 0), 2: mk(lead * 1.2 + e, 5), 3: mk(rng.normal(9, 10, 120), 10)}
+    H = lambda i: type("H", (), {"id": i})()
+    ctx = type("C", (), {"cfg": type("K", (), {"validation_fdr": .10})(), "members": {1: [H(1), H(2), H(3)]},
+                          "leads_by_family": {1: 1}, "famno": {1: 1, 2: 1, 3: 1}})()
+    rows = {r["variant_id"]: r for r in D.variants(ctx, tr, {})}
+    assert rows[2]["verdict"] in ("Adds nothing beyond the lead", "Earns alone, but its lead explains it")
+    assert rows[2]["beta_to_lead"] == pytest.approx(1.2, abs=.05)
+    assert rows[3]["verdict"].startswith("Distinct")
+    assert {"standalone", "own", "beyond", "beyond_q"} <= set(rows[3])
+
+
+def test_special_sessions_are_set_aside_in_new_jobs():
+    from alpha_lab.data.store import Dataset, drop_short_sessions
+    idx = pd.date_range("2026-01-05 09:15", periods=75, freq="5min").append(pd.date_range("2026-01-06 18:15", periods=13, freq="5min"))
+    fut = pd.DataFrame({"close": 1.0}, index=idx)
+    ds, special = drop_short_sessions(Dataset("BANKNIFTY", fut, pd.DataFrame(), pd.DataFrame(index=idx), ("x",)), 30)
+    assert special == [{"day": "2026-01-06", "bars": 13}] and len(ds.fut) == 75
+    assert drop_short_sessions(ds, 0)[1] == []

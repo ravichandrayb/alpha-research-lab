@@ -12,7 +12,7 @@ from sqlalchemy import func, select, update
 
 from . import costs
 from .config import PEER, ResearchConfig
-from .data.store import DataError, load_dataset, load_snapshots
+from .data.store import DataError, drop_short_sessions, load_dataset, load_snapshots
 from .db import HoldoutLook, Hypothesis, Job, Pattern, Strategy, now_ist
 from .discovery import engines
 from .discovery.scorer import coverage, score_all, shortlist
@@ -87,6 +87,7 @@ class Runner:
         cfg, today = self.cfg, now_ist().date()
         with self.S() as s:
             ds = load_dataset(s, cfg.symbol, PEER[cfg.symbol], _ts(self.start), _ts(self.end, True))
+        ds, special = drop_short_sessions(ds, cfg.min_session_bars)
         if ds.synthetic and len(ds.sources) > 1:
             raise DataError("Simulated and real bars are mixed in the database. Run `purge-synthetic` first.")
         n = len(sessions_of(ds.fut.index))
@@ -163,7 +164,7 @@ class Runner:
         span = lambda a: [str(a[0])[:10], str(a[-1])[:10], len(a)]
         return {"funnel": funnel, "failed_at": by_gate, "synthetic": ds.synthetic, "sessions": n, "features": int(feats.shape[1]),
                 "dropped_for_lookahead": sorted(audit["leaking"]), "audit_moments": audit["moments_checked"],
-                "engines": {k: int(v) for k, v in scores.engine.value_counts().items()}, "coverage": cover, "prior_runs": self._prior_runs(split),
+                "engines": {k: int(v) for k, v in scores.engine.value_counts().items()}, "coverage": cover, "prior_runs": self._prior_runs(split), "special_sessions": special,
                 "families": {"count": len(fams), "candidates": len(specs), "largest": max((f["size"] for f in fams), default=0)},
                 "modules": sorted({module_of(f) for f in feats}), "cost_bps": float(np.mean([np.nanmean(c) for c in cost.values()])), "execution": model.describe(),
                 "cost_by_horizon": {int(h) * 5: float(np.nanmean(c)) for h, c in cost.items()},

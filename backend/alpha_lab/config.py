@@ -29,6 +29,7 @@ class ResearchConfig:
 
     # Chronological split of sessions. The holdout is only opened by candidates
     # that have already passed every other gate.
+    min_session_bars: int = 30            # sessions shorter than this (Muhurat, half days) are set aside
     discovery_frac: float = 0.50
     validation_frac: float = 0.30         # the remainder is the holdout
     embargo_sessions: int = 1
