@@ -583,7 +583,8 @@ def _fixed(p: dict) -> dict:
     return out
 
 
-def register(session, symbol: str, key: str, params: dict | None = None, cfg: ResearchConfig | None = None) -> Registration:
+def register(session, symbol: str, key: str, params: dict | None = None, cfg: ResearchConfig | None = None,
+             note: str = "") -> Registration:
     if key not in CATALOG:
         raise ValueError(f"Unknown hypothesis {key!r}. Known: {', '.join(CATALOG)}")
     cfg = cfg or ResearchConfig(symbol=symbol)
@@ -592,7 +593,11 @@ def register(session, symbol: str, key: str, params: dict | None = None, cfg: Re
     old = session.scalar(select(Registration).where(Registration.signature == sig))
     if old is not None:
         return old
-    r = Registration(key=key, symbol=symbol, signature=sig, params=params, reason=CATALOG[key].reason,
+    reason = CATALOG[key].reason
+    changed = {k: v for k, v in params.items() if CATALOG[key].params.get(k) != v}
+    if changed:
+        reason += f" Registered with changed settings {json.dumps(changed)}" + (f": {note}" if note else ".")
+    r = Registration(key=key, symbol=symbol, signature=sig, params=params, reason=reason,
                      registered_at=now_ist(), periods=_fixed(CATALOG[key].periods) if CATALOG[key].periods else _periods(session, symbol, cfg),
                      result={})
     session.add(r)

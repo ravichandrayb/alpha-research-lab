@@ -397,3 +397,11 @@ def test_one_minute_bars_import_without_being_resampled(tmp_path):
         import_bars(s, tmp_path / "n.csv", "NIFTY", "SPT1", log=lambda *_: None)
         got = load_bars(s, "NIFTY", "SPT1")
         assert len(got) == 2 * 375 and load_bars(s, "NIFTY", "SPOT").empty
+
+
+def test_changed_settings_make_a_new_registration_with_the_reason_kept(S):
+    with S() as s:
+        a = prereg.register(s, "BANKNIFTY", "angle_momentum")
+        b = prereg.register(s, "BANKNIFTY", "angle_momentum", {"angle": 45.0}, note="the angle the strategy was meant to use")
+        assert a.id != b.id and b.params["angle"] == 45.0 and b.params["swing"] == a.params["swing"]
+        assert '"angle": 45.0' in b.reason and "meant to use" in b.reason and "changed settings" not in a.reason
