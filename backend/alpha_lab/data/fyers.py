@@ -51,11 +51,20 @@ def connect() -> ReadOnlyFyers:
     return ReadOnlyFyers(fyersModel.FyersModel(client_id=cid, token=token, is_async=False, log_path=""))
 
 
-class Throttle:
-    """Stays under FYERS' Standard limits (5 a second, 50 a minute). Going over the per-minute
-    limit more than three times blocks the account for the rest of the day, so this is strict."""
+PLANS = {"standard": (45, 0.25), "prime": (450, 0.12)}     # requests a minute, seconds between requests
 
-    def __init__(self, per_minute=45, gap=0.25, clock=time.monotonic, sleep=time.sleep):
+
+class Throttle:
+    """Stays under FYERS' limits: 5 a second and 50 a minute on Standard, 10 and 500 on Prime.
+    Going over the per-minute limit more than three times blocks the account for the rest of
+    the day, so both settings keep a margin. Set FYERS_PLAN=prime in .env on Prime."""
+
+    def __init__(self, per_minute=None, gap=None, clock=time.monotonic, sleep=time.sleep):
+        plan = os.environ.get("FYERS_PLAN", "standard").lower()
+        if plan not in PLANS:
+            raise DataError("FYERS_PLAN must be 'standard' or 'prime'")
+        per_minute = per_minute or PLANS[plan][0]
+        gap = PLANS[plan][1] if gap is None else gap
         self.per_minute, self.gap, self.clock, self.sleep, self.times = per_minute, gap, clock, sleep, []
 
     def wait(self):
