@@ -325,6 +325,16 @@ CATALOG = {d.key: d for d in [
                premium_sell, 300.0,
                {"development": ["2016-01-01", "2023-12-31"], "holdout": ["2024-01-03", "2025-03-31"],
                 "excluded": ["2025-04-01", "registration"], "forward_from": "registration"}),
+    Definition("premium_sell_close", "Sell defined-risk premium every week, at the close",
+               "The original premium-selling idea, every week regardless of volatility, entered at the close two sessions before "
+               "expiry so that NSE's end-of-day prices can test it over 2016-2023. Registered after the high-volatility third of "
+               "those weeks had been seen (premium_sell_high_iv_close), so it is not wholly blind; the other weeks were not looked at. "
+               "April 2025 onward is excluded because that year's condors have been studied in detail.",
+               "options", "bps of the most the trade can lose",
+               {"sessions_before": 2, "entry": "15:25", "short_em": 1.0, "wing_em": 1.0},
+               premium_sell, 300.0,
+               {"development": ["2016-01-01", "2023-12-31"], "holdout": ["2024-01-03", "2025-03-31"],
+                "excluded": ["2025-04-01", "registration"], "forward_from": "registration"}),
 ]}
 
 

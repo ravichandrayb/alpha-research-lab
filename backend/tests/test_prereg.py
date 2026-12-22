@@ -240,3 +240,10 @@ def test_close_version_is_registered_with_its_own_unseen_dates(S):
         r = prereg.register(s, "NIFTY", "premium_sell_high_iv_close")
     assert r.periods["development"] == ["2016-01-01", "2023-12-31"] and r.periods["excluded"][0] == "2025-04-01"
     assert r.params["entry"] == "15:25" and r.params["iv_min"] == .18
+
+
+def test_unconditional_close_condor_has_no_volatility_filter(S):
+    with S() as s:
+        r = prereg.register(s, "NIFTY", "premium_sell_close")
+    assert "iv_min" not in r.params and r.params["entry"] == "15:25"
+    assert r.periods["development"] == ["2016-01-01", "2023-12-31"] and r.periods["excluded"][0] == "2025-04-01"
