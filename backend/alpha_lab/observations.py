@@ -19,7 +19,8 @@ from .config import PEER, SYMBOLS, ResearchConfig
 from .data.store import DataError, load_dataset
 from .db import Hypothesis, Job, Observation, now_ist
 from .features.engine import WARMUP_SESSIONS, compute
-from .research import _ts, cost_series
+from .execution import CostModel
+from .research import _ts
 from .strategy.rules import forward_returns, freeze, mask, take_trades
 from .validation.splits import main_split, rows
 from .validation.stats import bootstrap_mean, summary
@@ -70,7 +71,9 @@ def _test(session, symbol, rule, cfg, start, end, sessions_from=None, learn_frac
     sub = feats[r]
     fwd = forward_returns(ds.fut, rule["horizon"])[r] * 1e4
     i = take_trades(mask(rule, sub), fwd, rule["horizon"])
-    cost = cost_series(ds.fut, ResearchConfig(**{**cfg.__dict__, "symbol": symbol}), now_ist().date())[r][i]
+    cfg_s = ResearchConfig(**{**cfg.__dict__, "symbol": symbol})
+    model = CostModel.from_db(session, symbol, cfg_s, now_ist().date(), feats)
+    cost = model.round_trip(ds.fut, feats, rule["horizon"])[0][r][i]
     gross = rule["direction"] * fwd[i]
     day = sub.index.normalize().to_numpy()[i]
     s = summary(gross - cost, gross, day, len(test))

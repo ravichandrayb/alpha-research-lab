@@ -160,6 +160,9 @@ class PaperPosition(Base):
     gross_bps = Column(Float)
     net_bps = Column(Float)
     net_rupees = Column(Float)
+    cost_bps = Column(Float)                               # total cost charged to this trade
+    entry_spread_bps = Column(Float)                       # quoted half-spread at entry, when a quote was recorded
+    exit_spread_bps = Column(Float)
     note = Column(Text)
 
 
@@ -197,4 +200,19 @@ def make_session(url: str | None = None):
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=10000")
     Base.metadata.create_all(engine)
+    _add_missing_columns(engine)
     return sessionmaker(engine, expire_on_commit=False, future=True)
+
+
+def _add_missing_columns(engine) -> None:
+    """New nullable columns on existing tables. create_all only creates missing tables."""
+    from sqlalchemy import inspect, text
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            if not insp.has_table(table.name):
+                continue
+            have = {c["name"] for c in insp.get_columns(table.name)}
+            for col in table.columns:
+                if col.name not in have and col.nullable:
+                    conn.execute(text(f'ALTER TABLE {table.name} ADD COLUMN {col.name} {col.type.compile(engine.dialect)}'))

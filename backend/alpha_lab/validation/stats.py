@@ -52,9 +52,10 @@ def benjamini_hochberg(p: np.ndarray, total: int | None = None) -> np.ndarray:
 def summary(net: np.ndarray, gross: np.ndarray, day: np.ndarray, n_sessions: int) -> dict:
     """All returns in basis points of notional."""
     if len(net) == 0:
-        return {"trades": 0, "days": 0, "net": None, "gross": None, "t": None, "p": 1.0, "win_rate": None,
+        return {"trades": 0, "days": 0, "net": None, "gross": None, "t": None, "p": 1.0, "win_rate": None, "gross_t": None, "gross_p": 1.0, "cost": None,
                 "sharpe": None, "max_drawdown": None, "total": 0.0, "profit_factor": None}
     m, t, k = daily_t(net, day)
+    _, tg, _ = daily_t(gross, day)
     _, inv = np.unique(day, return_inverse=True)
     daily = np.zeros(max(n_sessions, k))
     daily[:k] = np.bincount(inv, net)
@@ -62,6 +63,7 @@ def summary(net: np.ndarray, gross: np.ndarray, day: np.ndarray, n_sessions: int
     dd = float((np.maximum.accumulate(np.r_[0, eq]) - np.r_[0, eq]).max())
     loss = -net[net < 0].sum()
     return {"trades": int(len(net)), "days": int(k), "net": float(m), "gross": float(gross.mean()), "t": float(t),
+            "gross_t": float(tg), "gross_p": p_greater(tg, k), "cost": float((gross - net).mean()),
             "p": p_greater(t, k), "win_rate": float((net > 0).mean()),
             "sharpe": float(daily.mean() / daily.std() * np.sqrt(252)) if daily.std() > 0 else None,
             "max_drawdown": dd, "total": float(net.sum()),

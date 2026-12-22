@@ -31,6 +31,7 @@ CAUSES = {
     "holdout": "Failed the final holdout",
     "variant": "Variant of a stronger hypothesis",
     "drift": "Mostly market drift",
+    "reused": "Holdout already used for it",
 }
 VERDICTS = {
     "against": "Conclusively unprofitable",
@@ -136,6 +137,83 @@ def drift(ev: dict) -> dict:
     return out
 
 
+EDGE = {
+    "economic": "Economic edge",
+    "uneconomic": "Real edge, uneconomic after costs",
+    "drift": "Only market drift",
+    "none": "No underlying edge shown",
+    "unknown": "Too little data",
+}
+
+
+def edge_type(ev: dict) -> dict:
+    """Gross and net judged separately, on fresh data.
+
+    economic:   the after-cost result is profitable across its whole 90% range;
+    uneconomic: before costs it beats simply holding, significantly, but it does not pay after costs;
+    drift:      positive before costs, but no better than holding;
+    none:       not even the before-cost result is distinguishable from zero.
+    """
+    v, b = ev.get("validation") or {}, ev.get("baseline") or {}
+    n = int(v.get("trades") or 0)
+    gross, net = _num(v.get("gross")), _num(v.get("net"))
+    gt = _num(v.get("gross_t"))
+    if gt is None and gross is not None and _se(v):
+        gt = gross / _se(v)                     # older jobs: same standard error, cost is a constant shift
+    et = _num(b.get("excess_t"))
+    if et is None and _num(b.get("excess")) is not None and gt and gross:
+        et = _num(b.get("excess")) / abs(gross / gt)
+    low = _num((v.get("interval") or {}).get("low"))
+    if n < MIN_JUDGE or gross is None:
+        key = "unknown"
+    elif low is not None and low > 0:
+        key = "economic"
+    elif (et is not None and et > Z) or (et is None and gt is not None and gt > Z):
+        # Without a hold-only comparison (older jobs), significant before costs is the best available test.
+        key = "uneconomic"
+    elif gt is not None and gt > Z:
+        key = "drift"
+    else:
+        key = "none"
+    gi = v.get("gross_interval") or {}
+    return {"key": key, "label": EDGE[key], "gross": gross, "gross_t": gt, "gross_low": _num(gi.get("low")), "gross_high": _num(gi.get("high")),
+            "net": net, "net_t": _num(v.get("t")), "net_low": low, "net_high": _num((v.get("interval") or {}).get("high")),
+            "excess": _num(b.get("excess")), "excess_t": et, "cost": _num(v.get("cost")) or ((gross - net) if gross is not None and net is not None else None)}
+
+
+INCONCLUSIVE = {
+    "insufficient_trades": "Insufficient trades",
+    "weak_power": "Weak statistical power",
+    "unstable": "Unstable across periods",
+    "small_effect": "Effect smaller than detectable",
+}
+
+
+def why_inconclusive(s: dict, v: dict, cost: float | None, observed: float | None = None) -> dict | None:
+    """For a result that neither clearly pays nor clearly loses: every reason that applies, most basic first."""
+    if v["key"] not in ("inconclusive", "no_data"):
+        return None
+    reasons = []
+    if s["too_few"] or s["trades"] < MIN_JUDGE:
+        reasons.append("insufficient_trades")
+    if s["mde"] is not None and cost and s["mde"] > cost:
+        reasons.append("weak_power")
+    if s["unstable"]:
+        reasons.append("unstable")
+    if not reasons:
+        reasons.append("small_effect")
+    detail = {
+        "insufficient_trades": f"{s['trades']} trades on fresh data; at least {s['min_trades']} are needed.",
+        "weak_power": f"The smallest edge {s['trades']} trades could reliably detect is {s['mde']:.1f} bps, more than the {cost:.1f} bps cost of a trade."
+                      if s["mde"] is not None and cost else "",
+        "unstable": f"Profitable in {s['folds_profitable']} of {s['folds']} test periods; results swing between profit and loss.",
+        "small_effect": (f"Enough trades and stable, but the observed {observed:+.1f} bps after costs is below the {s['mde']:.1f} bps this sample can reliably detect."
+                         if observed is not None else f"Enough trades and stable, but any edge is below the {s['mde']:.1f} bps this sample can detect.")
+                        if s["mde"] is not None else "Any edge is too small to tell apart from zero.",
+    }
+    return {"primary": reasons[0], "label": INCONCLUSIVE[reasons[0]], "reasons": [{"key": r, "label": INCONCLUSIVE[r], "detail": detail[r]} for r in reasons]}
+
+
 def verdict(ev: dict) -> dict:
     v = ev.get("validation") or {}
     iv = v.get("interval") or {}
@@ -171,10 +249,11 @@ def cause(failed: str | None, s: dict, r: dict, c: dict, fam: dict | None = None
     if failed == "validation_fdr" and fam and not fam.get("lead"):
         return "variant"
     # purged_cv, walk_forward, validation_fdr: say which underlying reason fits best.
-    if d and d["mostly_drift"] and c["profitable_before_costs"]:
-        return "drift"
-    if c["costs_killed_it"]:
+    edge = (d or {}).get("edge")
+    if edge == "uneconomic" or (edge is None and c["costs_killed_it"]):
         return "costs"
+    if edge == "drift" or (d and d["mostly_drift"] and c["profitable_before_costs"]):
+        return "drift"
     if s["unstable"]:
         return "unstable"
     if r["concentrated"]:
@@ -191,12 +270,20 @@ def diagnose(h: dict, cfg: dict, cost_bps: float | None = None, sessions: int | 
     r = regime_concentration(ev, int(cfg.get("min_regime_trades", 10)), c["cost"])
     dr = drift(ev)
     fam = ev.get("family")
+    vd = verdict(ev)
+    et = edge_type(ev)
+    dr = {**dr, "edge": et["key"]}
     key = cause(failed, s, r, c, fam, dr) if h.get("status") == "rejected" else None
+    if key == "holdout" and ev.get("holdout_reused"):
+        key = "reused"
     g = next((x for x in gates if x["key"] == failed), None)
     return {"failed": h.get("status") == "rejected", "failed_gate": failed, "failed_gate_name": g["name"] if g else None,
             "gate_detail": g["detail"] if g else None, "cause": key, "cause_label": CAUSES.get(key),
             "gates_failed": [x["name"] for x in gates if x["passed"] is False],
-            "sample": s, "regime": r, "costs": c, "drift": dr, "family": fam, "verdict": verdict(ev)}
+            "sample": s, "regime": r, "costs": c, "drift": dr, "family": fam, "verdict": vd, "edge": et,
+            "inconclusive": why_inconclusive(s, vd, c["cost"], c["net"]), "validation": {k: (ev.get("validation") or {}).get(k) for k in
+                                                                               ("trades", "gross", "net", "t", "gross_t", "interval", "gross_interval")},
+            "family_q": next((x.get("value") for x in gates if x["key"] == "validation_fdr"), None)}
 
 
 def job_report(hypotheses: list[dict], cfg: dict, cost_bps: float | None, summary: dict | None = None) -> dict:
@@ -222,10 +309,13 @@ def job_report(hypotheses: list[dict], cfg: dict, cost_bps: float | None, summar
         "profitable_before_costs_only": count(lambda d: d["costs"]["costs_killed_it"]),
         "real_before_costs_only": count(lambda d: d["costs"]["costs_killed_it"] and d["costs"]["real_before_costs"]),
         "underpowered": count(lambda d: d["sample"]["evidence"] == "underpowered"),
+        "by_edge": _tally(d["edge"]["label"] for d in items),
+        "inconclusive": _tally(d["inconclusive"]["label"] for d in failed if d["inconclusive"]),
+        "inconclusive_flags": _tally(r["label"] for d in failed if d["inconclusive"] for r in d["inconclusive"]["reasons"]),
         "mostly_drift": count(lambda d: d["drift"]["mostly_drift"]),
         "cost_bps": cost_bps, "cost_breakdown": summary.get("cost_breakdown"), "coverage": summary.get("coverage"),
     }
-    out = {**counts, "families": families_of(items)}
+    out = {**counts, "families": families_of(items), "prior_runs": summary.get("prior_runs")}
     out["headline"] = headline(out)
     return {"summary": out, "items": items}
 
@@ -247,6 +337,13 @@ def headline(s: dict) -> str:
     return " ".join(parts)
 
 
+def _tally(labels) -> dict:
+    out: dict = {}
+    for x in labels:
+        out[x] = out.get(x, 0) + 1
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+
+
 def families_of(items: list[dict]) -> list[dict]:
     """Families of related candidates, largest first, with what their members share."""
     groups: dict = {}
@@ -258,8 +355,12 @@ def families_of(items: list[dict]) -> list[dict]:
     for k, ds in groups.items():
         lead = next((d for d in ds if d["family"].get("lead")), ds[0])
         f = lead["family"]
-        out.append({"family": k, "size": len(ds), "lead_id": lead["id"], "lead_title": lead["title"], "lead_status": lead["status"],
-                    "members": [{"id": d["id"], "title": d["title"], "status": d["status"]} for d in ds],
+        nets = [d["validation"]["net"] for d in ds if d.get("validation") and d["validation"].get("net") is not None]
+        out.append({"family": k, "size": len(ds), "variants": len(ds) - 1, "lead_id": lead["id"], "lead_title": lead["title"], "lead_status": lead["status"],
+                    "lead": {"validation": lead.get("validation"), "edge": lead.get("edge"), "verdict": lead.get("verdict"), "q": lead.get("family_q"),
+                             "failed": lead.get("failed_gate_name"), "cause": lead.get("cause_label")},
+                    "variant_net_range": [min(nets), max(nets)] if len(nets) > 1 else None,
+                    "members": [{"id": d["id"], "title": d["title"], "status": d["status"], "net": (d.get("validation") or {}).get("net")} for d in ds],
                     "shared": f.get("shared") or [], "max_overlap": f.get("max_overlap"), "max_correlation": f.get("max_correlation"),
                     "max_conditions": f.get("max_conditions")})
     return sorted(out, key=lambda f: (-f["size"], f["family"]))

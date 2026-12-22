@@ -46,7 +46,7 @@ def test_profit_from_one_regime_is_flagged():
          {"regime": "Normal, rising", "trades": 40, "net": -7.5}]
     d = F.diagnose(hyp(net=.5, gross=8.5, t=.2, regimes=r, folds=(1, 1, 1, 1, -1)), CFG, 8.0)
     assert d["regime"]["concentrated"] and d["regime"]["best"] == "Volatile, rising"
-    assert d["cause"] == "regime"         # profitable overall, so the regime is what explains the failure
+    assert d["cause"] == "costs"          # real before costs (t 3.4), not after; the regime is reported as a flag
 
 
 @pytest.mark.parametrize("low,high,trades,key", [(-9, -1, 200, "against"), (-3, 4, 200, "inconclusive"), (1, 6, 200, "edge_but_rejected"),

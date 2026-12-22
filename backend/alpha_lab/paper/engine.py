@@ -116,7 +116,7 @@ def _step(session, st, ts, ds, feats, signal, needed, snaps, now, live):
         if pos.status == "cancelled":
             pos = None
     if pos and pos.status == "open" and pos.exit_due <= ts:
-        if _exit(session, st, pos, ts, bar, snaps):
+        if _exit(session, st, pos, ts, bar, snaps, feats):
             pos = None
             _check_decay(session, st)
     session.flush()
@@ -160,14 +160,51 @@ def _enter(session, st, pos, ts, bar, ds, snaps):
     pos.status, pos.entry_ts, pos.entry_price = "open", ts.to_pydatetime(), ref
 
 
-def _exit(session, st, pos, ts, bar, snaps) -> bool:
+def _quoted_half(session, symbol, at) -> float | None:
+    """Quoted half-spread from the recorded quote nearest `at`, if one is within 3 minutes."""
+    from ..db import FutureQuote
+    at = pd.Timestamp(at).to_pydatetime()
+    q = session.scalars(select(FutureQuote).where(FutureQuote.symbol == symbol, FutureQuote.ts >= at - timedelta(minutes=3),
+                                                  FutureQuote.ts <= at + timedelta(minutes=3))).all()
+    q = [x for x in q if x.bid and x.ask and x.ask >= x.bid]
+    if not q:
+        return None
+    x = min(q, key=lambda x: abs(x.ts - at))
+    return (x.ask - x.bid) / ((x.ask + x.bid) / 2) * 1e4 / 2
+
+
+def _model(session, st, feats):
+    from ..config import ResearchConfig
+    from ..execution import CostModel
+    c = st.rule["costs"]
+    cfg = ResearchConfig(symbol=st.symbol, slippage_bps=c["slippage_bps"], lots=c["lots"], cost_mode=c["mode"],
+                         spread_source=c.get("spread_source", "assumed"), impact_bps=c.get("impact_bps", 0.25))
+    return CostModel.from_db(session, st.symbol, cfg, now_ist().date(), feats)
+
+
+def _exit(session, st, pos, ts, bar, snaps, feats=None) -> bool:
     on = ts.date()
     if st.structure == "futures":
         import math
+        from ..execution import vol_regime
         c = st.rule["costs"]
         gross = pos.direction * math.log(bar.open / pos.entry_price) * 1e4
-        when = now_ist().date() if c["mode"] == "current" else on
-        cost = costs.futures_cost_bps(pos.entry_price, st.symbol, when, c["lots"], c["slippage_bps"])
+        model = _model(session, st, feats)
+        when = None if c["mode"] == "current" else [on]
+        fixed = float(model.fixed([pos.entry_price], when)[0])
+        pos.entry_spread_bps = _quoted_half(session, st.symbol, pos.entry_ts)
+        pos.exit_spread_bps = _quoted_half(session, st.symbol, ts)
+        if model.measured:
+            # The quote actually recorded at that moment if there is one, else the measured median for that time and regime.
+            reg = [-1]
+            if feats is not None and model.vol_cuts is not None and pd.Timestamp(pos.signal_ts) in feats.index:
+                reg = vol_regime(feats["vol_level"].loc[[pd.Timestamp(pos.signal_ts)]], model.vol_cuts)
+            side = lambda quoted, at: (quoted + c.get("impact_bps", 0.25)) if quoted is not None else float(model.half_spread([at], reg)[0])
+            var = side(pos.entry_spread_bps, pos.entry_ts) + side(pos.exit_spread_bps, ts)
+        else:
+            var = 2 * c["slippage_bps"]
+        cost = fixed + var
+        pos.cost_bps = cost
         pos.gross_bps, pos.net_bps = gross, gross - cost
         pos.net_rupees = pos.net_bps / 1e4 * pos.entry_price * pos.qty
         pos.exit_price = float(bar.open)

@@ -116,7 +116,7 @@ python -m alpha_lab.cli live            # leave running in market hours: collect
 | Not one lucky month | No month supplies over half the profit |
 | Final holdout | Significant on data nothing else has touched |
 
-At most three candidates per run may open the holdout. Every look is recorded permanently and makes the limit stricter, so re-running until something passes does not work.
+At most three candidates per run may open the holdout. Every look is recorded permanently and makes the limit stricter. An idea already judged on a holdout, or a close variant of it (same direction, mostly the same conditions), cannot pass on that holdout again in a later job: it needs new data. Each job also lists earlier jobs that searched the same data and which settings changed since, so re-running until something passes is visible and does not work.
 
 ### Choices worth knowing
 
@@ -144,7 +144,16 @@ So it is built to miss a modest real edge sooner than report a false one. **It h
 python -m alpha_lab.cli costs --symbol BANKNIFTY
 ```
 
-Prints each part of a futures round trip. At today's rates for BANKNIFTY that is about 7.9 bps, of which 5.0 is STT (0.05% on the sell side since April 2026), 0.9 is other charges and brokerage, and 2.0 is **assumed** slippage (1 bp each side). `live` records the futures bid and ask every 5 minutes; once it has, this command shows the measured spread next to the assumption. Change `slippage_bps` only if weeks of measured quotes support it. With recorded option quotes it also estimates what the same exposure costs through an at-the-money option, before time decay.
+Prints each part of a futures round trip, in basis points of the contract's notional (futures price × lot size, entry side), the same unit as a trade's percentage move. At today's rates for BANKNIFTY that is about 7.9 bps: 5.0 STT (0.05% on the sell side since April 2026), 0.9 other charges and brokerage, and 2.0 **assumed** slippage.
+
+The assumed slippage (`slippage_bps`, 1 bp each side) has always meant half the bid-ask spread **plus** market impact. So a measured spread replaces it rather than being added to it:
+
+- `live` records the near future's bid and ask twice per 5-minute bar, including the moment trades enter.
+- Once there are 1,000 quotes over 10 sessions (`spread_source: auto`), every job prices each trade's entry and exit separately: fixed charges, plus the median half-spread for that time of day and volatility regime at entry, plus the same at exit, plus `impact_bps` (0.25) each side.
+- Paper trades use the quote actually recorded at entry and exit when one is within 3 minutes, and store the spread they paid.
+- `costs` shows the median, 90th and 95th percentile spread, by time of day, around the open and close, by volatility regime, at paper-trade entries, and (with `--hypothesis N`) at a hypothesis's trade times.
+
+Two quotes per bar is a proxy: brief widening between samples is missed. With recorded option quotes, `costs` also estimates what the same exposure costs through an at-the-money option, before time decay.
 
 ## Failure analysis
 
@@ -162,6 +171,8 @@ The **Failure analysis** tab shows the same, and each evidence report has a sect
 - whether the before-cost profit came mostly from one market regime;
 - the result before and after costs, and whether the before-cost move was itself significant;
 - whether the failure is conclusive (the 90% range of its after-cost result is below zero) or only inconclusive.
+
+It also judges gross and net separately, on fresh data: **no underlying edge shown** (not even the before-cost result is distinguishable from zero), **only market drift** (positive before costs, but no better than holding), **real edge, uneconomic after costs** (beats holding before costs, significantly, but does not pay), or **economic edge**. Each inconclusive result says why: insufficient trades, weak statistical power (the sample cannot detect an edge as large as the cost), unstable across periods, or an effect smaller than the sample can detect. Families are reported family by family: the lead, its variants, how many entries they share, and the lead's before- and after-cost results.
 
 It also shows what was searched for every direction and holding period, what simply holding made in each, the cost breakdown, and the families of related candidates.
 

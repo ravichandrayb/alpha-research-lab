@@ -126,11 +126,11 @@ export function Candidates({ job, onOpen }) {
     <Card title={`Candidates from job ${j}`} note="Everything that reached validation, whether it passed or not. Open a report to see exactly why."
       actions={<label className="text-sm text-slate-300">Show <select value={show} onChange={(e) => setShow(e.target.value)} className="ml-1 rounded border border-slate-600 bg-slate-700 px-2 py-1 text-white">
         <option value="all">All ({items.length})</option><option value="passed">Accepted or held back</option><option value="question">Your questions</option></select></label>}>
-      <Table head={['Hypothesis', 'Found by', R('Gates passed'), R('Trades'), R('Net per trade'), 'Verdict', '']}>
+      <Table head={['Hypothesis', 'Found by', R('Gates passed'), R('Trades'), R('Before costs'), R('After costs'), 'Verdict', '']}>
         {items.filter((h) => show === 'all' || (show === 'passed' ? h.status !== 'rejected' : h.engine === 'question')).map((h) => (
           <tr key={h.id}>
             <Td className="min-w-[18rem] text-white">{h.title}</Td><Td className="whitespace-nowrap">{ENGINE[h.engine]}</Td><Td right>{h.passed} of {h.gates.length}</Td>
-            <Td right>{int(h.validation.trades)}</Td><Td right>{bps(h.validation.net)}</Td><Td>{verdict(h)}</Td>
+            <Td right>{int(h.validation.trades)}</Td><Td right>{bps(h.validation.gross)}</Td><Td right>{bps(h.validation.net)}</Td><Td>{verdict(h)}</Td>
             <Td><Button onClick={() => onOpen(h.id)} aria-label={`Open report: ${h.title}`}>Report</Button></Td>
           </tr>
         ))}
