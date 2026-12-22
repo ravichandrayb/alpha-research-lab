@@ -34,9 +34,11 @@ class ResearchConfig:
     embargo_sessions: int = 1
 
     # Search size
-    engines: tuple = ("statistical", "refinement", "clustering", "nonlinear", "timeseries")
+    engines: tuple = ("statistical", "refinement", "regimes", "clustering", "nonlinear", "timeseries")
     pair_features: int = 28               # features (by mutual information) used for pair tests
+    regime_features: int = 25             # conditions tested inside each market regime
     beam: int = 16                        # combinations carried forward at each refinement step
+    balance_shortlist: bool = True        # every direction and holding period gets places on the shortlist
     shortlist: int = 40                   # candidates sent on to validation
     min_rows: int = 100
     min_days: int = 40

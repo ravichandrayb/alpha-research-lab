@@ -13,7 +13,8 @@ import pandas as pd
 from ..config import ResearchConfig
 from ..strategy.rules import forward_returns, freeze, mask, modules_used, take_trades
 from .splits import Split, check_disjoint, purged_kfold, rows, walk_forward
-from .stats import benjamini_hochberg, bootstrap_mean, summary
+from . import similarity
+from .stats import benjamini_hochberg, bootstrap_mean, daily_t, summary
 
 GATES = [
     ("lookahead", "No look-ahead"), ("leakage", "No leakage between training and testing"),
@@ -114,6 +115,12 @@ class Evaluator:
         s["interval"] = bootstrap_mean(v.net, v.day, cfg.bootstrap, cfg.seed)
         ev["validation"] = s
         ev["_v"] = v
+        r = rows(self.feats.index, self.split.validation)
+        fw = self._fwd(spec["horizon"])[r]
+        ok = ~np.isnan(fw)
+        base, base_t, _ = daily_t(spec["direction"] * fw[ok], self.feats.index.normalize().to_numpy()[r][ok])
+        # What simply holding in the same direction for the same time made over the same sessions.
+        ev["baseline"] = {"gross": base, "t": base_t, "excess": (s["gross"] - base) if s["gross"] is not None else None}
         g["sample"] = _gate(s["trades"] >= cfg.min_trades, s["trades"], cfg.min_trades, f"{s['trades']} trades over {s['days']} days in validation.")
         won = np.mean([(f["net"] or 0) > 0 for f in wf])
         net = s["net"] or 0.0
@@ -144,18 +151,34 @@ class Evaluator:
         share = float(months.max() / months.sum()) if len(months) and months.sum() > 0 else 1.0
         g["months"] = _gate(share <= cfg.max_month_share, share, cfg.max_month_share, f"The best month supplies {share:.0%} of validation profit."
                             if months.sum() > 0 else "No overall profit in validation.")
+        ev["_discovery_t"] = disc["t"]
         g["discovery_fdr"] = _gate(disc["q"] <= cfg.discovery_fdr, disc["q"], cfg.discovery_fdr,
-                                   f"The relationship before costs has a false-discovery rate of {_p(disc['q'])} after counting all {disc['trials']:,} attempts.")
+                                   f"Compared with simply holding in the same direction, the effect before costs has a false-discovery rate of {_p(disc['q'])} "
+                                   f"after counting all {disc['trials']:,} attempts.")
         ev["modules"] = modules_used(spec)
         return {"gates": g, "evidence": ev}
 
     def finish(self, specs: list[dict], results: list[dict], open_holdout) -> None:
         """Gates that need the whole batch: the fresh-data correction, then the holdout."""
         cfg = self.cfg
-        p = np.array([r["evidence"]["validation"]["p"] for r in results])
-        for r, qv in zip(results, benjamini_hochberg(p)):
-            r["gates"]["validation_fdr"] = _gate(qv <= cfg.validation_fdr, float(qv), cfg.validation_fdr,
-                                                 f"False-discovery rate {_p(qv)} across the {len(p)} candidates tested on fresh data.")
+        lead_by = [r["evidence"]["_discovery_t"] for r in results]
+        disc_trades = [self.trades(freeze(s, self.feats[rows(self.feats.index, self.split.discovery)]), self.split.discovery) for s in specs]
+        fam = similarity.families(specs, disc_trades, lead_by)
+        leads = [f["lead"] for f in fam["families"]]
+        p = np.array([results[i]["evidence"]["validation"]["p"] for i in leads])
+        q = dict(zip(leads, benjamini_hochberg(p))) if leads else {}
+        for i, r in enumerate(results):
+            f = fam["member"][i]
+            r["evidence"]["family"] = {"family": f["family"], "lead": f["lead"] == i, "size": f["size"], "lead_index": f["lead"],
+                                       "members_index": f["members"], "shared": f["shared"], "max_overlap": f["max_overlap"],
+                                       "max_correlation": f["max_correlation"], "max_conditions": f["max_conditions"]}
+            if i in q:
+                r["gates"]["validation_fdr"] = _gate(q[i] <= cfg.validation_fdr, float(q[i]), cfg.validation_fdr,
+                                                     f"False-discovery rate {_p(q[i])} across the {len(leads)} independent families tested on fresh data.")
+            else:
+                r["gates"]["validation_fdr"] = _gate(False, None, None, f"A variant in family {f['family']}. Only each family's lead, "
+                                                     "chosen on discovery data before validation, is tested, so variations of one idea count once.")
+        self.families = fam
         ready = [i for i, r in enumerate(results) if all(x["passed"] for x in r["gates"].values())]
         ready.sort(key=lambda i: results[i]["evidence"]["validation"]["p"])
         # Several survivors are often the same effect in different words. Opening the holdout for each
@@ -170,6 +193,7 @@ class Evaluator:
         looks = open_holdout(through) if through else 0
         for i, (spec, r) in enumerate(zip(specs, results)):
             ev = r["evidence"]
+            ev.pop("_discovery_t", None)
             v = ev.pop("_v")
             ev["equity"] = _equity(v, "validation")
             if i not in through:

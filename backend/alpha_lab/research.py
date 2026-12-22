@@ -15,7 +15,7 @@ from .config import PEER, ResearchConfig
 from .data.store import DataError, load_dataset, load_snapshots
 from .db import HoldoutLook, Hypothesis, Job, Pattern, Strategy, now_ist
 from .discovery import engines
-from .discovery.scorer import score_all, shortlist
+from .discovery.scorer import coverage, score_all, shortlist
 from .features.engine import WARMUP_SESSIONS, _base, audit_lookahead, compute, module_of
 from .strategy import spreads
 from .strategy.rules import forward_returns, freeze, mask, signature, title
@@ -125,6 +125,7 @@ class Runner:
         if scores.empty:
             raise DataError("No condition occurred often enough to test.")
         chosen = shortlist(scores, proposals, disc, cfg, set(range(len(questions))))
+        cover = coverage(scores, chosen, disc, fwd, float(np.mean(dcost)))
 
         ev = Evaluator(ds.fut, feats, cost, split, cfg, audit)
         specs, results, meta = [], [], []
@@ -132,7 +133,7 @@ class Runner:
             if k % 5 == 0:
                 self.report(f"Validating candidate {k + 1} of {len(chosen)}", .70 + .2 * k / len(chosen))
             spec = {"terms": proposals[row.proposal][1], "direction": int(row.direction), "horizon": int(row.horizon)}
-            info = {"trials": len(scores), "q": float(row.q_gross), "p": float(row.p_gross), "t": float(row.t_gross), "t_net": float(row.t_net), "rows": int(row.rows),
+            info = {"trials": len(scores), "q": float(row.q_excess), "p": float(row.p_excess), "t": float(row.t_excess), "t_gross": float(row.t_gross), "t_net": float(row.t_net), "rows": int(row.rows),
                     "days": int(row.days), "gross": float(row.gross_bps), "net": float(row.gross_bps - np.nanmean(dcost))}
             specs.append(spec)
             meta.append((row.engine, info))
@@ -143,9 +144,11 @@ class Runner:
 
         self.report("Saving evidence", .95)
         accepted = self._save(ds, specs, meta, results, today)
+        fams = ev.families["families"]
         funnel = [{"stage": "Hypotheses tested", "count": len(scores)},
                   {"stage": "Looked profitable in discovery", "count": int((scores.p_net < .05).sum())},
                   {"stage": "Sent to validation", "count": len(specs)},
+                  {"stage": "Independent families among them", "count": len(fams)},
                   {"stage": "Passed every earlier gate", "count": sum(x["status"] == "held" or x["gates"][-1]["passed"] is not None for x in results)},
                   {"stage": "Opened the holdout", "count": sum(x["gates"][-1]["passed"] is not None for x in results)},
                   {"stage": "Accepted", "count": accepted}]
@@ -156,8 +159,11 @@ class Runner:
         span = lambda a: [str(a[0])[:10], str(a[-1])[:10], len(a)]
         return {"funnel": funnel, "failed_at": by_gate, "synthetic": ds.synthetic, "sessions": n, "features": int(feats.shape[1]),
                 "dropped_for_lookahead": sorted(audit["leaking"]), "audit_moments": audit["moments_checked"],
-                "engines": {k: int(v) for k, v in scores.engine.value_counts().items()},
+                "engines": {k: int(v) for k, v in scores.engine.value_counts().items()}, "coverage": cover,
+                "families": {"count": len(fams), "candidates": len(specs), "largest": max((f["size"] for f in fams), default=0)},
                 "modules": sorted({module_of(f) for f in feats}), "cost_bps": float(np.mean(cost)),
+                "cost_breakdown": {k: v for k, v in costs.futures_breakdown(float(np.median(ds.fut.close)), cfg.symbol, today if cfg.cost_mode == "current"
+                                   else ds.fut.index[-1].date(), cfg.lots, cfg.slippage_bps).items()},
                 "periods": {"discovery": span(split.discovery), "validation": span(split.validation), "holdout": span(split.holdout)}}
 
     def _answer(self, question, disc, fwd, cost):
@@ -196,12 +202,14 @@ class Runner:
         cfg, accepted = self.cfg, 0
         snaps = None
         with self.S() as s:
+            saved = []
             for spec, (engine, info), r in zip(specs, meta, results):
                 sig = signature(cfg.symbol, spec)
                 h = Hypothesis(job_id=self.id, signature=sig, symbol=cfg.symbol, engine=engine, title=title(spec), spec=spec,
                                status=r["status"], failed_gate=r["failed_gate"], discovery=info,
                                evidence={**r["evidence"], "gates": r["gates"]}, score=r.get("score"))
                 s.add(h)
+                saved.append(h)
                 if not r["accepted"]:
                     continue
                 accepted += 1
@@ -216,6 +224,13 @@ class Runner:
                 s.execute(update(Strategy).where(Strategy.signature == sig, Strategy.status == "approved").values(status="retired"))
                 s.add(Strategy(hypothesis_id=h.id, signature=sig, version=last + 1, symbol=cfg.symbol, title=h.title, rule=rule,
                                spread_replay=rep, expectancy=r["evidence"]["out_of_sample"], score=r["score"], synthetic=ds.synthetic))
+            s.flush()
+            ids = [h.id for h in saved]
+            for h in saved:
+                f = dict(h.evidence["family"])
+                f["lead_id"] = ids[f.pop("lead_index")]
+                f["member_ids"] = [ids[i] for i in f.pop("members_index")]
+                h.evidence = {**h.evidence, "family": f}
             s.commit()
         return accepted
 

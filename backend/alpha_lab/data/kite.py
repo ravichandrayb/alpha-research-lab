@@ -128,6 +128,23 @@ class Collector:
         other = {r.ts.date() for r in rows if r.expiry is not None and r.expiry != expiry}
         return df[~df.ts.dt.date.isin(other)]
 
+    def quote_future(self, symbol: str, now: datetime) -> dict:
+        """Best bid and ask of the near future, to measure the spread a trade actually pays."""
+        from ..db import FutureQuote
+        fut = self.near_future(symbol, now.date())
+        key = f"NFO:{fut['tradingsymbol']}"
+        q = self.kite.quote([key]).get(key) or {}
+        depth = q.get("depth") or {}
+        top = lambda side, f: (depth.get(side) or [{}])[0].get(f)
+        row = FutureQuote(symbol=symbol, ts=now.replace(microsecond=0), bid=top("buy", "price"), ask=top("sell", "price"),
+                          bid_qty=top("buy", "quantity"), ask_qty=top("sell", "quantity"), ltp=q.get("last_price"))
+        if not (row.bid and row.ask and row.ask >= row.bid):
+            return {"stored": 0}
+        with self.sessions() as s:
+            s.merge(row)
+            s.commit()
+        return {"stored": 1}
+
     def snapshot_chain(self, symbol: str, now: datetime, strikes: int = 12, expiries: int = 2) -> dict:
         spot = self.kite.ltp([SPOT[symbol]])[SPOT[symbol]]["last_price"]
         df = self.nfo(now.date())

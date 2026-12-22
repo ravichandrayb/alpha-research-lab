@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 
 from .config import SYMBOLS, ResearchConfig
 from .data.store import coverage
-from .db import HoldoutLook, Hypothesis, Job, PaperPosition, Pattern, Strategy, make_session, now_ist
+from .db import HoldoutLook, Hypothesis, Job, Observation, PaperPosition, Pattern, Strategy, make_session, now_ist
 from .paper import engine as paper
 from .research import create_job
 from .validation import failure
@@ -173,16 +173,18 @@ def blueprint(sessions=None, launch=None) -> Blueprint:
 
     def analysis_input(s, h):
         job = s.get(Job, h.job_id)
-        return job.config, (job.summary or {}).get("cost_bps")
+        summ = job.summary or {}
+        return job.config, summ.get("cost_bps"), ((summ.get("periods") or {}).get("validation") or [None] * 3)[2]
 
     @bp.get("/candidates/<int:i>")
     def candidate(i):
         with S() as s:
             h = s.get(Hypothesis, i) or abort(404, "No such candidate")
-            cfg, cost = analysis_input(s, h)
+            cfg, cost, sessions = analysis_input(s, h)
             row = {"status": h.status, "failed_gate": h.failed_gate, "evidence": h.evidence, "discovery": h.discovery}
+            obs = s.scalar(select(Observation).where(Observation.hypothesis_id == h.id))
             return jsonify({**brief(h), "spec": h.spec, "evidence": h.evidence, "created_at": _plain(h.created_at),
-                            "diagnosis": failure.diagnose(row, cfg, cost)})
+                            "diagnosis": failure.diagnose(row, cfg, cost, sessions), "observation": obs.id if obs else None})
 
     @bp.get("/failures")
     def failures():
@@ -192,9 +194,41 @@ def blueprint(sessions=None, launch=None) -> Blueprint:
             if job is None:
                 return jsonify(job=None, summary=None, items=[])
             hs = [{"id": h.id, "title": h.title, "engine": h.engine, "status": h.status, "failed_gate": h.failed_gate,
-                   "evidence": h.evidence, "discovery": h.discovery}
+                   "evidence": h.evidence, "discovery": h.discovery, "spec": h.spec}
                   for h in s.scalars(select(Hypothesis).where(Hypothesis.job_id == jid).order_by(Hypothesis.id))]
-            return jsonify(job=jid, **failure.job_report(hs, job.config, (job.summary or {}).get("cost_bps")))
+            return jsonify(job=jid, symbol=job.symbol, **failure.job_report(hs, job.config, (job.summary or {}).get("cost_bps"), job.summary))
+
+    @bp.post("/candidates/<int:i>/observe")
+    def observe(i):
+        from .observations import keep
+        with S() as s:
+            o = keep(s, i, (request.get_json() or {}).get("note", ""))
+            return jsonify(id=o.id, hypothesis_id=o.hypothesis_id), 201
+
+    @bp.get("/observations")
+    def observations():
+        with S() as s:
+            return jsonify([{"id": o.id, "hypothesis_id": o.hypothesis_id, "symbol": o.symbol, "note": o.note, "kept": _plain(o.created_at),
+                             "data_end": _plain(o.data_end), "title": s.get(Hypothesis, o.hypothesis_id).title}
+                            for o in s.scalars(select(Observation).order_by(Observation.id))])
+
+    @bp.get("/observations/<int:i>/review")
+    def observation_review(i):
+        from .observations import review
+        with S() as s:
+            return jsonify(review(s, s.get(Observation, i) or abort(404, "No such observation")))
+
+    @bp.get("/costs")
+    def cost_view():
+        from .cost_report import report
+        sym = request.args.get("symbol", "BANKNIFTY")
+        if sym not in SYMBOLS:
+            abort(400, "Unknown symbol")
+        with S() as s:
+            r = report(s, sym)
+            if "breakdown" in r:
+                r["breakdown"] = {k: _plain(v) for k, v in r["breakdown"].items()}
+            return jsonify(r)
 
     def strat(s, st):
         d = _row(st, "id", "hypothesis_id", "version", "symbol", "title", "rule", "structure", "spread_replay", "expectancy", "score", "status",
