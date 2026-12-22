@@ -273,3 +273,41 @@ def test_condor_costs_are_itemised_and_larger_orders_only_cut_brokerage(S):
     assert lots[0]["net"] == pytest.approx(d["net"]) and lots[0]["net"] < lots[1]["net"] < lots[2]["net"]
     assert lots[2]["cost"] > 0                                                   # spread and statutory charges remain
     assert "Lots per order" in prereg.format_report(out)
+
+
+def test_bhavcopy_import_keeps_the_monthly_expiries(tmp_path):
+    import zipfile
+    from alpha_lab.data.importer import import_bhavcopy
+    from alpha_lab.data.store import load_snapshots
+    exps = ["2026-01-08", "2026-01-15", "2026-01-22", "2026-01-29", "2026-02-26", "2026-03-26"]
+    rows = []
+    for e in exps:
+        for k in (24800, 25000, 25200):
+            for r, px in (("CE", 260 - (k - 25000) / 4), ("PE", 260 + (k - 25000) / 4)):
+                rows.append({"TradDt": "2026-01-05", "FinInstrmTp": "IDO", "TckrSymb": "NIFTY", "XpryDt": e, "StrkPric": k, "OptnTp": r,
+                             "ClsPric": px, "OpnIntrst": 10, "TtlTradgVol": 5})
+    name = "BhavCopy_NSE_FO_0_0_0_20260105_F_0000.csv"
+    with zipfile.ZipFile(tmp_path / f"{name}.zip", "w") as z:
+        z.writestr(name, pd.DataFrame(rows).to_csv(index=False))
+    S2 = make_session(f"sqlite:///{tmp_path}/m.db")
+    with S2() as s:
+        import_bhavcopy(s, tmp_path, "NIFTY", log=lambda *_: None)
+        kept = sorted({str(x) for x in load_snapshots(s, "NIFTY").expiry})
+    assert kept == ["2026-01-08", "2026-01-15", "2026-01-29", "2026-02-26"]      # two nearest and two monthly
+
+
+def test_put_spreads_respect_their_limits(S):
+    with S() as s:
+        D = prereg.load_data(s, "BANKNIFTY", prereg.ResearchConfig(symbol="BANKNIFTY"), True)
+    t = prereg.put_spread(D, {"cycle": "monthly", "entry": "10:00", "short_em": .25, "wing_em": .2})
+    assert len(t) > 3
+    assert (t.short_put > t.long_put).all() and (t.short_put < t.fwd).all()
+    assert (t.payout >= 0).all() and (t.payout <= t.width + 1e-9).all()
+    assert (t.net >= -1e4 - t.cost - 1e-6).all() and (t.cost > 0).all()        # never worse than a full loss plus its costs
+    assert (t.brokerage_rs == 40).all()                                         # two orders, not four
+    assert (pd.DatetimeIndex(t.end) > pd.DatetimeIndex(t.day)).all()
+    with S() as s:
+        r = prereg.register(s, "NIFTY", "put_spread_weekly")
+        m = prereg.register(s, "NIFTY", "put_spread_monthly")
+    assert r.params["cycle"] == "weekly" and r.periods["development"][0] == "2019-03-01"
+    assert m.params["cycle"] == "monthly" and m.periods["holdout"] == ["2024-01-03", "2025-03-31"]

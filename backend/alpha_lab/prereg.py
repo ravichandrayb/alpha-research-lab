@@ -238,6 +238,95 @@ def _parity_settle(S, exp):
     return float(w.sort_values("d").drop_duplicates("ts").f.median())
 
 
+def put_spread(D: Data, p: dict) -> pd.DataFrame:
+    """Put credit spread held to expiry. Entered at the first chain snapshot at or after `entry` on the first
+    session after an expiry of the chosen cycle (weekly: any expiry; monthly: the last expiry of a month),
+    on that cycle's next expiry. Short put one expected move (the at-the-money straddle) below the forward,
+    long put one more expected move below. Sold at the bid, bought at the ask; one lot per order. Returned
+    as bps of the most the trade can lose."""
+    S = D.snaps
+    if S.empty:
+        return _finish([])
+    quoted = S.bid.gt(0) & S.ask.gt(0) & S.ask.ge(S.bid)
+    traded = ~quoted & S.ltp.gt(0) & S.bid.isna() & S.ask.isna()
+    half = np.maximum(ASSUMED_HALF[0], ASSUMED_HALF[1] * S.ltp)
+    S = S.assign(assumed=traded, bid=S.bid.where(quoted, S.ltp - half), ask=S.ask.where(quoted, S.ltp + half))[quoted | traded]
+    S = S.assign(exp=pd.to_datetime(S.expiry))
+    spot = D.spot.close
+    late = spot[spot.index.time >= time(15, 0)]
+    settle = late.groupby(late.index.normalize()).mean()
+    allexp = pd.Series(sorted(S.exp.unique()))
+    cycle = allexp if p["cycle"] == "weekly" else allexp.groupby(allexp.dt.to_period("M")).max().reset_index(drop=True)
+    cycle = cycle.sort_values().to_numpy()
+    days = np.array(sorted(S.ts.dt.normalize().unique()))
+    start = time.fromisoformat(p["entry"])
+    rows, skip = [], {}
+    no = lambda why: skip.__setitem__(why, skip.get(why, 0) + 1)
+    for prev, nxt in zip(cycle[:-1], cycle[1:]):
+        after = days[days > prev]
+        if not len(after):
+            continue
+        day = pd.Timestamp(after[0])
+        if day >= pd.Timestamp(nxt):
+            continue
+        exp = pd.Timestamp(nxt)
+        g = S[(S.ts.dt.normalize() == day) & (S.exp == exp) & (S.ts.dt.time >= start)]
+        if g.empty or (g.ts.iloc[0] - day.replace(hour=start.hour, minute=start.minute)) > pd.Timedelta(minutes=20):
+            no("No chain quote near the entry time")
+            continue
+        snap = g[g.ts == g.ts.iloc[0]].assign(mid=lambda x: (x.bid + x.ask) / 2, assumed=lambda x: x.assumed.astype(float))
+        c = snap.pivot_table(index="strike", columns="right", values=["bid", "ask", "mid", "assumed"])
+        if ("mid", "CE") not in c or ("mid", "PE") not in c:
+            no("Calls or puts missing")
+            continue
+        both = c.dropna()
+        if both.empty:
+            no("Calls or puts missing")
+            continue
+        if exp not in settle.index:
+            x_par = _parity_settle(S, exp)
+            if x_par is None:
+                no("Expiry not settled yet, or no index prices on expiry day")
+                continue
+            settle.loc[exp] = x_par
+        k0 = both.index[np.argmin(np.abs(both[("mid", "CE")] - both[("mid", "PE")]).to_numpy())]
+        fwd = k0 + both.loc[k0, ("mid", "CE")] - both.loc[k0, ("mid", "PE")]
+        em = both.loc[k0, ("mid", "CE")] + both.loc[k0, ("mid", "PE")]
+        puts = c[("bid", "PE")].dropna().index
+        sp = max((k for k in puts if k <= fwd - p["short_em"] * em), default=None)
+        lp = max((k for k in puts if sp is not None and k <= sp - p["wing_em"] * em), default=None)
+        if sp is None or lp is None:
+            no("The chain does not reach the short strike or wing")
+            continue
+        q = lambda f, k: float(c.loc[k, (f, "PE")])
+        credit, credit_mid = q("bid", sp) - q("ask", lp), q("mid", sp) - q("mid", lp)
+        width = sp - lp
+        risk = width - credit
+        if credit <= 0 or risk <= 0:
+            no("No credit after the bid-ask spread")
+            continue
+        x = float(settle[exp])
+        pay = max(sp - x, 0) - max(lp - x, 0)
+        qty = costs.lot_size_for_expiry(D.symbol, exp.date())
+        parts: dict = {}
+        for pr, side in ((q("bid", sp), "SELL"), (q("ask", lp), "BUY")):
+            for k, v in costs.option_order_breakdown(pr, qty, side, day.date()).items():
+                parts[k] = parts.get(k, 0.0) + v
+        parts["exercise_stt"] = costs.STT_EXERCISE * qty * max(lp - x, 0)
+        charges = sum(parts.values())
+        gross = (credit_mid - pay) / risk * 1e4
+        net = (credit - pay - charges / qty) / risk * 1e4
+        rows.append({"day": day, "end": exp, "gross": gross, "cost": gross - net, "credit": credit, "width": width,
+                     "assumed_spread": bool(float(c.loc[sp, ("assumed", "PE")]) > 0 or float(c.loc[lp, ("assumed", "PE")]) > 0),
+                     "short_put": sp, "long_put": lp, "settle": x, "position": -1, "entry_ts": g.ts.iloc[0], "fwd": float(fwd),
+                     "em": float(em), "credit_mid": credit_mid, "risk": risk, "payout": pay, "qty": qty,
+                     "spread_rs": (credit_mid - credit) * qty, **{f"{k}_rs": v for k, v in parts.items()},
+                     "iv_entry": _atm_iv(both, k0, fwd, g.ts.iloc[0], exp)})
+    out = _finish(rows)
+    out.attrs["skipped"] = skip
+    return out
+
+
 def _tyears(ts, exp):
     return float(years_to_expiry(pd.Series([ts]), pd.Series([exp])).iloc[0])
 
@@ -327,6 +416,21 @@ CATALOG = {d.key: d for d in [
                                  "expiry; strike where call and put closes are closest; forward = strike + call - put; time = calendar "
                                  "minutes to 15:30 on expiry / (365 x 24 x 60); average of the call and put implied volatilities"},
                premium_sell, 300.0,
+               {"development": ["2016-01-01", "2023-12-31"], "holdout": ["2024-01-03", "2025-03-31"],
+                "excluded": ["2025-04-01", "registration"], "forward_from": "registration"}),
+    Definition("put_spread_weekly", "Weekly put credit spread, held all week",
+               "Index puts are persistently expensive because funds buy them as crash insurance, and the market drifts up "
+               "over time. Held for the whole week, the expected move is larger than in the two-day condor while two legs halve "
+               "the brokerage, so costs are a smaller share; about fifty trades a year give the test real evidence.",
+               "options", "bps of the most the trade can lose",
+               {"cycle": "weekly", "entry": "15:25", "short_em": 1.0, "wing_em": 1.0}, put_spread, 300.0,
+               {"development": ["2019-03-01", "2023-12-31"], "holdout": ["2024-01-03", "2025-03-31"],
+                "excluded": ["2025-04-01", "registration"], "forward_from": "registration"}),
+    Definition("put_spread_monthly", "Monthly put credit spread",
+               "The same reasoning over a month: the expected move is several times the weekly one, so the same fixed charges "
+               "are a small share of what the trade can earn or lose. Fewer trades, about twelve a year.",
+               "options", "bps of the most the trade can lose",
+               {"cycle": "monthly", "entry": "15:25", "short_em": 1.0, "wing_em": 1.0}, put_spread, 300.0,
                {"development": ["2016-01-01", "2023-12-31"], "holdout": ["2024-01-03", "2025-03-31"],
                 "excluded": ["2025-04-01", "registration"], "forward_from": "registration"}),
     Definition("premium_sell_close", "Sell defined-risk premium every week, at the close",
