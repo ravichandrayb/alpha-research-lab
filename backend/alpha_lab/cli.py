@@ -241,6 +241,9 @@ def main(argv=None):
     rg.add_argument("action", choices=["list", "register", "run", "diagnose", "benchmark"])
     rg.add_argument("key", nargs="?", help="hypothesis to register (see: registered list), or 'all'")
     rg.add_argument("--symbol", default="BANKNIFTY", choices=SYMBOLS)
+    rg.add_argument("--set", nargs="+", default=[], metavar="NAME=VALUE",
+                    help="register with changed settings, e.g. --set angle=45. A new registration; it counts in the correction for good")
+    rg.add_argument("--note", default="", help="why the settings differ, kept with the registration")
     fa = sub.add_parser("failures", help="why a job's hypotheses failed")
     fa.add_argument("--job", type=int, help="job number (default: the latest finished job)")
     fa.add_argument("--all", action="store_true", help="list every candidate, not only the summary")
@@ -375,8 +378,20 @@ def main(argv=None):
                 keys = list(prereg.CATALOG) if a.key == "all" else [a.key]
                 if not a.key:
                     sys.exit("Name a hypothesis, or 'all': registered register daily_trend --symbol NIFTY")
+                changes = {}
+                for item in a.set:
+                    name, _, value = item.partition("=")
+                    try:
+                        changes[name] = json.loads(value)
+                    except ValueError:
+                        changes[name] = value
+                if changes and a.key == "all":
+                    sys.exit("Change settings for one hypothesis at a time.")
                 for k in keys:
-                    r = prereg.register(s, a.symbol, k)
+                    unknown = set(changes) - set(prereg.CATALOG[k].params)
+                    if unknown:
+                        sys.exit(f"{k} has no setting {', '.join(sorted(unknown))}. Its settings: {', '.join(prereg.CATALOG[k].params)}")
+                    r = prereg.register(s, a.symbol, k, changes or None, note=a.note)
                     print(f"Registered {k} for {a.symbol} on {r.registered_at:%Y-%m-%d} with settings {r.params}. "
                           f"Development {r.periods['development'][0]} to {r.periods['development'][1]}, holdout {r.periods['holdout'][0]} to "
                           f"{r.periods['holdout'][1]}, forward from {r.periods['forward_from']}. These are now fixed.")
