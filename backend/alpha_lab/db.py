@@ -188,6 +188,22 @@ class HoldoutLook(Base):
     job_id = Column(Integer, nullable=False)
 
 
+class Registration(Base):
+    """A hypothesis written down, with its reason and fixed settings, before its results were seen.
+    Registrations are never deleted: each one counts in the false-discovery correction for good."""
+    __tablename__ = "registrations"
+    id = Column(Integer, primary_key=True)
+    key = Column(String(40), nullable=False)
+    symbol = Column(String(20), nullable=False)
+    signature = Column(String(40), nullable=False, unique=True)
+    params = Column(JSON, nullable=False)
+    reason = Column(Text)
+    registered_at = Column(DateTime, nullable=False, default=now_ist)
+    periods = Column(JSON, nullable=False)        # development and holdout, fixed when registered
+    result = Column(JSON, default=dict)           # the latest evaluation
+    holdout = Column(JSON)                         # set once, the first and only time the holdout is opened
+
+
 Index("ix_snap_symbol_ts", OptionSnapshot.symbol, OptionSnapshot.ts)
 
 

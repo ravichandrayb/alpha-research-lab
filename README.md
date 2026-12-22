@@ -201,6 +201,36 @@ Special sessions shorter than 30 bars, such as Muhurat trading, are set aside in
 
 The Failure analysis tab has the same, with a button to run it.
 
+### Registered hypotheses
+
+Discovery searches thousands of rules, so any one of them needs overwhelming evidence. The other way in is to write a few ideas down first, each with an economic reason why someone would keep paying for it, and test each once:
+
+```bash
+python -m alpha_lab.cli registered list                         # what can be registered, with reasons and settings
+python -m alpha_lab.cli registered register all --symbol NIFTY  # fixes settings and periods from today
+python -m alpha_lab.cli registered run --symbol NIFTY
+```
+
+The first three:
+
+| Key | Idea | Data | Results in |
+|---|---|---|---|
+| `daily_trend` | Long after a 20-session rise, short after a fall, held close to close | futures | bps of notional per session |
+| `gap_fade` | Trade against an unusually large opening gap until late morning | futures | bps of notional per trade |
+| `premium_sell` | Iron condor two sessions before expiry, short strikes one expected move out, held to expiry | options | bps of the most the trade can lose |
+
+The rules:
+
+- Settings are frozen at registration. Different settings are a new registration, and every registration ever made for a symbol counts in the false-discovery correction for good, including ones with too little data.
+- Development (discovery plus validation sessions) and holdout dates are fixed at registration. Nothing is fitted on development, only judged.
+- An idea must pass on development: enough trades, profitable after costs once corrected for every registration, positive in at least three of five periods without significant instability, and no month carrying most of the profit.
+- Only then is the holdout opened, once. The look is recorded with discovery jobs' looks and raises the bar for all of them.
+- Forward results, from after registration, are reported separately. No research of any kind could have seen that data.
+- Each idea states in advance the smallest edge worth having; the report says how many trades it would take to show it.
+- Option entries need a bid and an ask for every leg near the entry time; otherwise there is no trade, and the report counts the reasons.
+
+Option history comes from the live collector (or Fyers Prime), so `premium_sell` will mostly show forward results at first. Daily trend holds positions overnight; paper trading does not take overnight positions yet.
+
 ### Research observations
 
 A failed hypothesis can still point at something worth watching. Keep it from its evidence report, or:
