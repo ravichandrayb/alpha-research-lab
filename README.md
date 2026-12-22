@@ -2,7 +2,7 @@
 
 Searches NIFTY, BANKNIFTY and FINNIFTY history for tradable patterns, tries hard to prove each one false, and paper trades the few that survive.
 
-**Paper trading only.** Kite is reached through a wrapper that allows market-data calls and refuses everything else. There is no order code in this repository, and a test checks that.
+**Paper trading only.** Kite and FYERS are reached through wrappers that allow market-data calls and refuse everything else. There is no order code in this repository, and a test checks that.
 
 ## Quick start
 
@@ -35,22 +35,50 @@ Before loading real data, run `python -m alpha_lab.cli purge-synthetic`. For a m
 
 ## Real data
 
-A job needs at least 250 sessions of 5-minute futures bars for the index and, for the relationship features, its related index. **Kite does not provide intraday candles for expired contracts**, so that history has to come from files. Kite then keeps it up to date.
+A job needs at least 250 sessions of 5-minute futures bars for the index, plus its related index (NIFTY with BANKNIFTY). Two sources, used together:
+
+- **FYERS for history.** Its expired F&O API returns 5-minute candles with open interest for contracts that have already expired. Kite does not: it serves intraday candles only for contracts still trading.
+- **Kite for the present.** `collect` and `live` keep the current contract and option chain up to date, and paper trading runs on Kite data.
+
+### History from FYERS
+
+Create an app at myapi.fyers.in, put its ID and secret in `backend/.env` (see `.env.example`), then:
+
+```bash
+python -m alpha_lab.cli fyers-login                  # once a day; opens the browser
+python -m alpha_lab.cli fyers-history                # NIFTY and BANKNIFTY, last two years
+python -m alpha_lab.cli fyers-history --symbols FINNIFTY --from 2023-01-01
+python -m alpha_lab.cli collect --days 60            # Kite: the contract still trading
+python -m alpha_lab.cli status
+```
+
+What you can get depends on your FYERS plan:
+
+| | Standard (free) | Prime |
+|---|---|---|
+| Index 5-minute bars | from 2025 | from 2017 |
+| Expired futures and options | last 2 years, **10 requests a day** | from October 2018, no daily cap |
+
+Each expired futures contract takes two requests, so two years of NIFTY and BANKNIFTY futures (about 100 requests) take around ten days on Standard. The command stops cleanly at the daily limit and carries on from where it stopped when run again. On Prime it takes a few minutes.
+
+`--options` also fetches near-the-money option candles with FYERS' IV for each expiry, which feeds the options features. That is thousands of requests, so it needs Prime. FYERS candles carry no bid or ask, so the option-spread check still needs quotes recorded by `live`.
+
+### From files
 
 ```bash
 # CSV, Parquet, a zip of CSVs, or a folder of any of these. Ticks or bars.
-python -m alpha_lab.cli import-bars   ~/data/nifty_fut.zip --symbol NIFTY
-python -m alpha_lab.cli import-bars   ~/data/nifty_spot.csv --symbol NIFTY --kind SPOT
+python -m alpha_lab.cli import-bars    ~/data/nifty_fut.zip --symbol NIFTY
+python -m alpha_lab.cli import-bars    ~/data/nifty_spot.csv --symbol NIFTY --kind SPOT
 python -m alpha_lab.cli import-options ~/data/nifty_options.zip --symbol NIFTY
-python -m alpha_lab.cli status
-
-python -m alpha_lab.cli collect         # recent futures and spot bars from Kite
-python -m alpha_lab.cli live            # leave running in market hours: collects, then paper trades
 ```
 
 If column names are not recognised, map them: `--col ts=Timestamp --col ltp=LastPrice`. Add `--dayfirst` for DD-MM-YYYY dates and `--cumulative-volume` if volume is the day's running total. Futures files should include an expiry column, so rolls are not mistaken for price moves.
 
-Options history is optional. Without it, options features and the spread check are skipped.
+### Keeping it current
+
+```bash
+python -m alpha_lab.cli live            # leave running in market hours: collects from Kite, then paper trades
+```
 
 ## How a job works
 
