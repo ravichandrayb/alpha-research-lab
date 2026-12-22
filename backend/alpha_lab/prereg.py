@@ -114,15 +114,14 @@ def gap_fade(D: Data, p: dict) -> pd.DataFrame:
     return _finish(rows)
 
 
-def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
-    """Iron condor on the nearest expiry, entered `sessions_before` weekdays before it. Short
-    strikes one expected move (the at-the-money straddle) from the forward, long wings one more
-    expected move out. Sold at the bid, bought at the ask, held to expiry, settled on the index's
-    average over the last half hour. Returned as bps of the most the trade can lose.
-    `spread_mult` widens every bid-ask spread around its mid, for cost sensitivity only."""
+def _prepared(D: Data, spread_mult: float = 1.0):
+    """Usable option prices, split by day once and kept on `D`, so that no step re-scans every quote.
+    Without bid and ask, prices are the last trade less or plus the assumed half-spread."""
+    cache = D.__dict__.setdefault("_prep", {})
+    key = (id(D.snaps), spread_mult)                          # replacing D.snaps invalidates it
+    if key in cache:
+        return cache[key]
     S = D.snaps
-    if S.empty:
-        return _finish([])
     quoted = S.bid.gt(0) & S.ask.gt(0) & S.ask.ge(S.bid)
     traded = ~quoted & S.ltp.gt(0) & S.bid.isna() & S.ask.isna()
     half = np.maximum(ASSUMED_HALF[0], ASSUMED_HALF[1] * S.ltp)
@@ -131,6 +130,21 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
     if spread_mult != 1.0:
         mid0 = (S.bid + S.ask) / 2
         S = S.assign(bid=mid0 - (mid0 - S.bid) * spread_mult, ask=mid0 + (S.ask - mid0) * spread_mult)
+    S = S.assign(d=S.ts.dt.normalize(), exp=pd.to_datetime(S.expiry))
+    byday = {d: g for d, g in S.groupby("d", sort=True)}
+    cache[key] = (S, byday)
+    return cache[key]
+
+
+def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
+    """Iron condor on the nearest expiry, entered `sessions_before` weekdays before it. Short
+    strikes one expected move (the at-the-money straddle) from the forward, long wings one more
+    expected move out. Sold at the bid, bought at the ask, held to expiry, settled on the index's
+    average over the last half hour. Returned as bps of the most the trade can lose.
+    `spread_mult` widens every bid-ask spread around its mid, for cost sensitivity only."""
+    if D.snaps.empty:
+        return _finish([])
+    S, byday = _prepared(D, spread_mult)
     day_close = spot.groupby(spot.index.normalize()).last() if (spot := D.spot.close) is not None else None
     spot = D.spot.close
     late = spot[spot.index.time >= time(15, 0)]
@@ -138,7 +152,7 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
     rows, skip = [], {}
     no = lambda why: skip.__setitem__(why, skip.get(why, 0) + 1)
     start = time.fromisoformat(p["entry"])
-    for day, g in S.groupby(S.ts.dt.normalize()):
+    for day, g in byday.items():
         exps = sorted(e for e in g.expiry.unique() if pd.Timestamp(e) >= day)
         if not exps:
             continue
@@ -152,7 +166,7 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
         snap = g[g.ts == g.ts.iloc[0]].assign(mid=lambda x: (x.bid + x.ask) / 2, assumed=lambda x: x.assumed.astype(float))
         c = snap.pivot_table(index="strike", columns="right", values=["bid", "ask", "mid", "assumed"])
         if exp not in settle.index:
-            x_par = _parity_settle(S, exp)
+            x_par = _parity_settle(byday, exp)
             if x_par is None:
                 no("Expiry not settled yet, or no index prices on expiry day")
                 continue
@@ -211,7 +225,7 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
         row.update(_greeks(g.ts.iloc[0], exp, fwd, [(sc, "CE", -1, q("mid", sc, "CE")), (lc, "CE", 1, q("mid", lc, "CE")),
                                                     (sp, "PE", -1, q("mid", sp, "PE")), (lp, "PE", 1, q("mid", lp, "PE"))], qty))
         row["iv_entry"] = iv0
-        row["iv_next"] = _iv_next(S, day, exp)
+        row["iv_next"] = _iv_next(byday, day, exp)
         prev = day_close[day_close.index < day]
         row["trend_before"] = float(prev.iloc[-1] / prev.iloc[-6] - 1) if len(prev) >= 6 else None
         rows.append(row)
@@ -224,11 +238,14 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
     return out
 
 
-def _parity_settle(S, exp):
+def _parity_settle(byday, exp):
     """Index level on expiry day from the options themselves (put-call parity on the expiring series,
     median over snapshots from 15:00), for history where index bars are not stored."""
     d = pd.Timestamp(exp)
-    x = S[(S.ts.dt.normalize() == d) & (S.ts.dt.time >= time(15, 0)) & (pd.to_datetime(S.expiry) == d)]
+    x = byday.get(d)
+    if x is None:
+        return None
+    x = x[(x.ts.dt.time >= time(15, 0)) & (x.exp == d)]
     if x.empty:
         return None
     w = x.assign(mid=(x.bid + x.ask) / 2).pivot_table(index=["ts", "strike"], columns="right", values="mid").dropna()
@@ -244,21 +261,16 @@ def put_spread(D: Data, p: dict) -> pd.DataFrame:
     on that cycle's next expiry. Short put one expected move (the at-the-money straddle) below the forward,
     long put one more expected move below. Sold at the bid, bought at the ask; one lot per order. Returned
     as bps of the most the trade can lose."""
-    S = D.snaps
-    if S.empty:
+    if D.snaps.empty:
         return _finish([])
-    quoted = S.bid.gt(0) & S.ask.gt(0) & S.ask.ge(S.bid)
-    traded = ~quoted & S.ltp.gt(0) & S.bid.isna() & S.ask.isna()
-    half = np.maximum(ASSUMED_HALF[0], ASSUMED_HALF[1] * S.ltp)
-    S = S.assign(assumed=traded, bid=S.bid.where(quoted, S.ltp - half), ask=S.ask.where(quoted, S.ltp + half))[quoted | traded]
-    S = S.assign(exp=pd.to_datetime(S.expiry))
+    S, byday = _prepared(D)
     spot = D.spot.close
     late = spot[spot.index.time >= time(15, 0)]
     settle = late.groupby(late.index.normalize()).mean()
     allexp = pd.Series(sorted(S.exp.unique()))
     cycle = allexp if p["cycle"] == "weekly" else allexp.groupby(allexp.dt.to_period("M")).max().reset_index(drop=True)
     cycle = cycle.sort_values().to_numpy()
-    days = np.array(sorted(S.ts.dt.normalize().unique()))
+    days = np.array(list(byday))
     start = time.fromisoformat(p["entry"])
     rows, skip = [], {}
     no = lambda why: skip.__setitem__(why, skip.get(why, 0) + 1)
@@ -270,7 +282,8 @@ def put_spread(D: Data, p: dict) -> pd.DataFrame:
         if day >= pd.Timestamp(nxt):
             continue
         exp = pd.Timestamp(nxt)
-        g = S[(S.ts.dt.normalize() == day) & (S.exp == exp) & (S.ts.dt.time >= start)]
+        g = byday[day]
+        g = g[(g.exp == exp) & (g.ts.dt.time >= start)]
         if g.empty or (g.ts.iloc[0] - day.replace(hour=start.hour, minute=start.minute)) > pd.Timedelta(minutes=20):
             no("No chain quote near the entry time")
             continue
@@ -284,7 +297,7 @@ def put_spread(D: Data, p: dict) -> pd.DataFrame:
             no("Calls or puts missing")
             continue
         if exp not in settle.index:
-            x_par = _parity_settle(S, exp)
+            x_par = _parity_settle(byday, exp)
             if x_par is None:
                 no("Expiry not settled yet, or no index prices on expiry day")
                 continue
@@ -321,7 +334,7 @@ def put_spread(D: Data, p: dict) -> pd.DataFrame:
                      "short_put": sp, "long_put": lp, "settle": x, "position": -1, "entry_ts": g.ts.iloc[0], "fwd": float(fwd),
                      "em": float(em), "credit_mid": credit_mid, "risk": risk, "payout": pay, "qty": qty,
                      "spread_rs": (credit_mid - credit) * qty, **{f"{k}_rs": v for k, v in parts.items()},
-                     "iv_entry": _atm_iv(both, k0, fwd, g.ts.iloc[0], exp)})
+                     "iv_entry": _atm_iv(both, k0, fwd, g.ts.iloc[0], exp), "sp_mid": q("mid", sp), "lp_mid": q("mid", lp)})
     out = _finish(rows)
     out.attrs["skipped"] = skip
     return out
@@ -355,15 +368,21 @@ def _atm_iv(chain, k0, fwd, ts, exp):
     return float(np.nanmean(ivs)) if not np.isnan(ivs).all() else None
 
 
-def _iv_next(S, day, exp):
+def _iv_next(byday, day, exp):
     """At-the-money implied volatility at the last snapshot of the session after entry, same expiry."""
-    later = S[(S.ts.dt.normalize() > day) & (S.ts.dt.normalize() < pd.Timestamp(exp)) & (S.expiry == pd.Timestamp(exp).date())]
-    if later.empty:
-        later = S[(S.ts.dt.normalize() > day) & (S.ts.dt.normalize() < pd.Timestamp(exp)) & (pd.to_datetime(S.expiry) == pd.Timestamp(exp))]
-    if later.empty:
+    exp = pd.Timestamp(exp)
+    later = None
+    for d, g in byday.items():
+        if day < d < exp:
+            g = g[g.exp == exp]
+            if len(g):
+                later = g
+                break
+        elif d >= exp:
+            break
+    if later is None:
         return None
-    d = later.ts.dt.normalize().min()
-    snap = later[later.ts == later[later.ts.dt.normalize() == d].ts.max()]
+    snap = later[later.ts == later.ts.max()]
     c = snap.assign(mid=(snap.bid + snap.ask) / 2).pivot_table(index="strike", columns="right", values="mid").dropna()
     if c.empty or "CE" not in c or "PE" not in c:
         return None
@@ -604,6 +623,15 @@ def load_data(session, symbol: str, cfg: ResearchConfig, need_options: bool) -> 
     return Data(symbol, fut, spot, snaps, 0.0, cfg.slippage_bps)
 
 
+def trading_days(D: Data) -> np.ndarray:
+    """Every session with futures bars or option prices. History before the futures bars (2016-2024 from
+    end-of-day option files) must still be split into periods for the stability check."""
+    days = [sessions_of(D.fut.index)]
+    if len(D.snaps):
+        days.append(np.unique(D.snaps.ts.dt.normalize().to_numpy()))
+    return np.unique(np.concatenate(days))
+
+
 def run(session, symbol: str, cfg: ResearchConfig | None = None) -> dict:
     """Evaluate every registration for `symbol`. The holdout is opened at most once per registration."""
     cfg = cfg or ResearchConfig(symbol=symbol)
@@ -611,7 +639,7 @@ def run(session, symbol: str, cfg: ResearchConfig | None = None) -> dict:
     if not regs:
         raise ValueError(f"Nothing is registered for {symbol}. Register a hypothesis first.")
     D = load_data(session, symbol, cfg, any(CATALOG[r.key].data == "options" for r in regs))
-    allsess = sessions_of(D.fut.index)
+    allsess = trading_days(D)
     trades, dev = {}, {}
     for r in regs:
         trades[r.id] = CATALOG[r.key].fn(D, r.params)
@@ -855,3 +883,102 @@ def format_diagnostics(d: dict) -> str:
                  + ("  forward" if x["period"] == "forward" else ""))
     L.append("\nThese describe the registered test's trades. A setting suggested by them is a new registration, judged only on unseen data.")
     return "\n".join(l for l in L if l is not None)
+
+
+
+# ---------------------------------------------------------------- put spreads against their market exposure
+def _put_delta(fwd, k, mid, t):
+    """Black-76 delta of a put from its own implied volatility (a numerical derivative)."""
+    iv = implied_vol(np.array([mid]), fwd, np.array([k]), t, np.array([False]))[0]
+    if np.isnan(iv) or t <= 0:
+        return None
+    h = fwd * 1e-4
+    up, dn = black76(fwd + h, k, t, iv, False), black76(fwd - h, k, t, iv, False)
+    return float((up - dn) / (2 * h))
+
+
+def spread_benchmark(session, symbol: str, key: str = "put_spread_weekly", cfg: ResearchConfig | None = None) -> dict:
+    """How much of a put spread's result is simply market exposure. At entry the spread behaves like a small
+    long futures position (its delta). That position, held unchanged to expiry, is the benchmark; what is
+    left is the part earned from the puts' price. Development and forward data only; descriptive. The
+    benchmark is a measuring stick, not a tradable hedge: it has no costs and needs fractional lots."""
+    from scipy.stats import t as tdist
+    cfg = cfg or ResearchConfig(symbol=symbol)
+    r = session.scalar(select(Registration).where(Registration.symbol == symbol, Registration.key == key).order_by(Registration.id))
+    if r is None:
+        raise ValueError(f"{key} is not registered for {symbol}.")
+    if CATALOG[key].fn is not put_spread:
+        raise ValueError("The market-exposure comparison is for the put spreads.")
+    D = load_data(session, symbol, cfg, True)
+    t = put_spread(D, r.params)
+    a, b = r.periods["development"]
+    t = pd.concat([_slice(t, a, b).assign(period="development"), _slice(t, r.periods["forward_from"], "2100-01-01").assign(period="forward")])
+    if t.empty:
+        return {"symbol": symbol, "key": key, "trades": 0}
+    yrs = [_tyears(e, x) for e, x in zip(t.entry_ts, t.end)]
+    delta = [(-(_put_delta(f, sp, ms, y) or np.nan) + (_put_delta(f, lp, ml, y) or np.nan))
+             for f, sp, lp, ms, ml, y in zip(t.fwd, t.short_put, t.long_put, t.sp_mid, t.lp_mid, yrs)]
+    t = t.assign(delta=delta, move=t.settle - t.fwd)
+    t["market"] = t.delta * t.move / t.risk * 1e4          # bps of the most the trade can lose
+    t["excess"] = t.gross - t.market
+    t["ret"] = t.move / t.fwd * 100
+    dev = t[(t.period == "development") & t.delta.notna()]
+    out = {"symbol": symbol, "key": key, "trades": int(len(dev)), "forward_trades": int((t.period == "forward").sum()),
+           "unmeasured": int(t.delta.isna().sum())}
+    if len(dev) < 5:
+        return out
+    day = pd.DatetimeIndex(dev.day).to_numpy()
+    for col in ("gross", "market", "excess", "net"):
+        m, tt, _ = daily_t(dev[col].to_numpy(float), day)
+        out[col] = {"mean": m, "t": tt}
+    out["excess_net"] = dict(zip(("mean", "t"), daily_t((dev.net - dev.market).to_numpy(float), day)[:2]))
+    out["delta"] = float(dev.delta.mean())
+    out["delta_1pct"] = float((dev.delta * dev.fwd * .01 / dev.risk * 1e4).mean())   # bps of max loss for a 1% rise
+    # Regression of the before-cost result on the market's move over the trade.
+    X = np.c_[np.ones(len(dev)), dev.ret.to_numpy()]
+    y = dev.gross.to_numpy()
+    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+    e = y - X @ beta
+    cov = (e @ e) / (len(y) - 2) * np.linalg.inv(X.T @ X)
+    out["regression"] = {"alpha": float(beta[0]), "alpha_t": float(beta[0] / np.sqrt(cov[0, 0])), "per_pct": float(beta[1]),
+                         "per_pct_t": float(beta[1] / np.sqrt(cov[1, 1])), "r2": float(1 - (e @ e) / ((y - y.mean()) @ (y - y.mean())))}
+    out["index_return"] = float((dev.ret / 100 + 1).prod() - 1)
+    bands = [("Fell over 2%", dev.ret < -2), ("Fell 0-2%", (dev.ret >= -2) & (dev.ret < 0)), ("Rose 0-2%", (dev.ret >= 0) & (dev.ret < 2)),
+             ("Rose over 2%", dev.ret >= 2)]
+    out["by_move"] = [{"move": k, "trades": int(m.sum()), "gross": float(dev.gross[m].mean()) if m.any() else None,
+                       "market": float(dev.market[m].mean()) if m.any() else None, "excess": float(dev.excess[m].mean()) if m.any() else None}
+                      for k, m in bands]
+    yr = dev.assign(y=pd.DatetimeIndex(dev.day).year).groupby("y")
+    out["by_year"] = [{"year": int(k), "trades": int(len(g)), "gross": float(g.gross.mean()), "market": float(g.market.mean()),
+                       "excess": float(g.excess.mean()), "index": float((g.ret / 100 + 1).prod() - 1)} for k, g in yr]
+    return out
+
+
+def format_benchmark(d: dict) -> str:
+    if not d.get("gross"):
+        return f"Not enough {d.get('key')} trades to compare ({d.get('trades', 0)})."
+    f = lambda x, n=1: "n/a" if x is None else f"{x:+.{n}f}"
+    rg = d["regression"]
+    L = [f"{d['key']} against its market exposure, {d['symbol']}: {d['trades']} development trades, bps of the most each trade can lose. "
+         "The holdout is not used.", "",
+         f"  At entry the spread behaves like a long futures position of {d['delta']:.2f} index units per unit: a 1% rise is worth about "
+         f"{d['delta_1pct']:+.0f} bps of the maximum loss. Over these trades the index moved {d['index_return']:+.0%} in total.",
+         "",
+         f"  {'':<38}{'Average':>9}{'t':>7}",
+         f"  {'Before costs':<38}{f(d['gross']['mean']):>9}{f(d['gross']['t'], 2):>7}",
+         f"  {'Market exposure (the benchmark)':<38}{f(d['market']['mean']):>9}{f(d['market']['t'], 2):>7}",
+         f"  {'Beyond the market, before costs':<38}{f(d['excess']['mean']):>9}{f(d['excess']['t'], 2):>7}",
+         f"  {'Beyond the market, after costs':<38}{f(d['excess_net']['mean']):>9}{f(d['excess_net']['t'], 2):>7}",
+         "",
+         f"  Regression of the before-cost result on the index's move: {f(rg['alpha'])} when the index is unchanged (t {f(rg['alpha_t'], 2)}), "
+         f"{f(rg['per_pct'])} for each 1% the index moves (t {f(rg['per_pct_t'], 2)}); the move explains {rg['r2']:.0%} of the variation.",
+         "", f"  {'Index over the trade':<20}{'Trades':>7}{'Before costs':>14}{'Market':>9}{'Beyond':>9}"]
+    for x in d["by_move"]:
+        L.append(f"  {x['move']:<20}{x['trades']:>7}{f(x['gross']):>14}{f(x['market']):>9}{f(x['excess']):>9}")
+    L += ["", f"  {'Year':<8}{'Trades':>7}{'Index':>8}{'Before costs':>14}{'Market':>9}{'Beyond':>9}"]
+    for x in d["by_year"]:
+        L.append(f"  {x['year']:<8}{x['trades']:>7}{x['index']:>+8.0%}{f(x['gross']):>14}{f(x['market']):>9}{f(x['excess']):>9}")
+    L += ["", "  The benchmark holds the entry delta unchanged to expiry and pays no costs; it measures exposure, it is not a tradable hedge."]
+    if d.get("unmeasured"):
+        L.append(f"  {d['unmeasured']} trades had no measurable delta (an implied volatility could not be found) and are left out.")
+    return "\n".join(L)
