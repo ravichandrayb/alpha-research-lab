@@ -127,6 +127,7 @@ def main(argv=None):
     fy.add_argument("--options", action="store_true", help="also near-the-money option candles with IV (needs FYERS Prime)")
     fy.add_argument("--strikes", type=int, default=10, help="strikes either side of the index range (with --options)")
     sub.add_parser("fyers-login", help="sign in to FYERS and save today's access token")
+    sub.add_parser("kite-login", help="sign in to Kite and save today's access token")
     v = sub.add_parser("live", help="collect and paper trade through the session")
     v.add_argument("--symbols", nargs="+", default=["NIFTY", "BANKNIFTY"], choices=SYMBOLS), v.add_argument("--once", action="store_true")
     d = sub.add_parser("discover", help="run a discovery job now")
@@ -174,6 +175,11 @@ def main(argv=None):
         col = Collector(connect(), S)
         for sym in a.symbols:
             print(sym, json.dumps(col.collect_bars(sym, now_ist(), a.days)))
+    elif a.cmd == "kite-login":
+        from .data.kite import login
+        f = Path(__file__).parent.parent / ".env"
+        f.touch(mode=0o600, exist_ok=True)
+        login(f)
     elif a.cmd == "fyers-login":
         from .data.fyers import login
         f = Path(__file__).parent.parent / ".env"

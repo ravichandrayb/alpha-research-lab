@@ -85,6 +85,8 @@ If column names are not recognised, map them: `--col ts=Timestamp --col ltp=Last
 
 ### Keeping it current
 
+Kite needs a new access token each morning. Put `KITE_API_KEY` and `KITE_API_SECRET` in `backend/.env` once, then run `python -m alpha_lab.cli kite-login` daily.
+
 ```bash
 python -m alpha_lab.cli live            # leave running in market hours: collects from Kite, then paper trades
 ```

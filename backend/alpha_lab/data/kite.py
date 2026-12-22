@@ -41,6 +41,29 @@ def connect() -> ReadOnlyKite:
     return ReadOnlyKite(client)
 
 
+def login(env_file) -> None:
+    """Interactive Kite sign-in. Writes the day's access token to backend/.env and never prints it."""
+    import webbrowser
+    from urllib.parse import parse_qs, urlparse
+    from dotenv import set_key
+    from kiteconnect import KiteConnect
+    key, secret = os.environ.get("KITE_API_KEY"), os.environ.get("KITE_API_SECRET")
+    if not key or not secret:
+        raise DataError("Set KITE_API_KEY and KITE_API_SECRET in backend/.env first (from developers.kite.trade).")
+    kite = KiteConnect(api_key=key)
+    webbrowser.open(kite.login_url())
+    print("Sign in to Kite in the browser window that opened.")
+    pasted = input("Then paste the full address of the page it lands on: ").strip()
+    token = (parse_qs(urlparse(pasted).query).get("request_token") or [pasted])[0]
+    try:
+        session = kite.generate_session(token, api_secret=secret)
+    except Exception as e:
+        raise DataError(f"Kite did not issue a token ({type(e).__name__}). Sign in again: a request token works only once, for a few minutes.")
+    set_key(str(env_file), "KITE_ACCESS_TOKEN", session["access_token"])
+    os.chmod(env_file, 0o600)
+    print("Saved the Kite access token to backend/.env. It is valid until about 6 am tomorrow.")
+
+
 class Collector:
     def __init__(self, kite, sessions, pause: float = 0.35):
         self.kite, self.sessions, self.pause = kite, sessions, pause
