@@ -314,6 +314,17 @@ CATALOG = {d.key: d for d in [
                premium_sell, 300.0,
                {"development": ["2022-01-01", "2024-09-30"], "holdout": ["2024-10-03", "2025-03-31"],
                 "excluded": ["2025-04-01", "registration"], "forward_from": "registration"}),
+    Definition("premium_sell_high_iv_close", "Sell defined-risk premium when options are expensive, at the close",
+               "The same idea as premium_sell_high_iv, entered at the close two sessions before expiry so that it can be tested "
+               "on NSE's end-of-day prices back to 2016: many separate high-volatility episodes the 2025-26 sample never saw.",
+               "options", "bps of the most the trade can lose",
+               {"sessions_before": 2, "entry": "15:25", "short_em": 1.0, "wing_em": 1.0, "iv_min": 0.18,
+                "iv_definition": "Black-76, rate 6.5%, on closing prices (NSE bhavcopy, or the first snapshot at or after 15:25), nearest "
+                                 "expiry; strike where call and put closes are closest; forward = strike + call - put; time = calendar "
+                                 "minutes to 15:30 on expiry / (365 x 24 x 60); average of the call and put implied volatilities"},
+               premium_sell, 300.0,
+               {"development": ["2016-01-01", "2023-12-31"], "holdout": ["2024-01-03", "2025-03-31"],
+                "excluded": ["2025-04-01", "registration"], "forward_from": "registration"}),
 ]}
 
 

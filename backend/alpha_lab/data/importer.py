@@ -173,3 +173,75 @@ def import_options(session, path, symbol: str, columns=None, dayfirst=False, eve
     if not total:
         raise DataError(f"No CSV or Parquet files found in {path}")
     return total
+
+
+# ---------------------------------------------------------------- NSE F&O bhavcopy (end of day)
+OLD = {"INSTRUMENT": "kind", "SYMBOL": "underlying", "EXPIRY_DT": "expiry", "STRIKE_PR": "strike", "OPTION_TYP": "right",
+       "CLOSE": "ltp", "OPEN_INT": "oi", "CONTRACTS": "volume", "TIMESTAMP": "date"}
+UDIFF = {"FinInstrmTp": "kind", "TckrSymb": "underlying", "XpryDt": "expiry", "StrkPric": "strike", "OptnTp": "right",
+         "ClsPric": "ltp", "OpnIntrst": "oi", "TtlTradgVol": "volume", "TradDt": "date"}
+
+
+def read_bhavcopy(df: pd.DataFrame) -> pd.DataFrame:
+    """One day's NSE F&O bhavcopy, old (fo02JAN2023bhav.csv) or UDiFF (BhavCopy_NSE_FO_..._F_0000.csv), as index options."""
+    cols = {str(c).strip(): c for c in df.columns}
+    if "TckrSymb" in cols:
+        out = df.rename(columns={cols[k]: v for k, v in UDIFF.items() if k in cols})
+        out = out[out.kind.astype(str).str.strip() == "IDO"]
+        out["expiry"] = pd.to_datetime(out.expiry).dt.date
+        out["date"] = pd.to_datetime(out.date)
+    elif "INSTRUMENT" in cols:
+        out = df.rename(columns={cols[k]: v for k, v in OLD.items() if k in cols})
+        out = out[out.kind.astype(str).str.strip() == "OPTIDX"]
+        out["expiry"] = pd.to_datetime(out.expiry.astype(str).str.strip().str.title(), format="%d-%b-%Y").dt.date
+        out["date"] = pd.to_datetime(out.date.astype(str).str.strip().str.title(), format="%d-%b-%Y")
+    else:
+        raise DataError("Not an NSE F&O bhavcopy: expected INSTRUMENT (old format) or TckrSymb (UDiFF) columns.")
+    out = out.assign(underlying=out.underlying.astype(str).str.strip(), right=out.right.astype(str).str.strip().str.upper())
+    for c in ("strike", "ltp", "oi", "volume"):
+        out[c] = pd.to_numeric(out[c], errors="coerce")
+    return out[["date", "underlying", "expiry", "strike", "right", "ltp", "oi", "volume"]]
+
+
+def import_bhavcopy(session, path, symbol: str, until=None, max_expiries: int = 2, width: float = .12, log=print) -> dict:
+    """End-of-day option prices from NSE bhavcopies, stamped at 15:30. Only contracts that traded that
+    day are kept (an untraded contract's close is stale), for the two nearest expiries and strikes within
+    `width` of the forward. Days that already have intraday quotes from another source are left alone."""
+    from sqlalchemy import func, select
+    from ..db import OptionSnapshot
+    have = {pd.Timestamp(d).normalize() for (d,) in session.execute(
+        select(func.date(OptionSnapshot.ts)).where(OptionSnapshot.symbol == symbol, OptionSnapshot.source != "bhavcopy").distinct())}
+    total, days, skipped = {}, 0, 0
+    for name, raw in read_frames(path):
+        try:
+            df = read_bhavcopy(raw)
+        except DataError:
+            continue
+        df = df[(df.underlying == symbol) & (df.volume > 0) & (df.ltp > 0)]
+        if df.empty:
+            continue
+        day = df.date.iloc[0].normalize()
+        if (until is not None and day > pd.Timestamp(until)) or day in have:
+            skipped += 1
+            continue
+        df = df[pd.to_datetime(df.expiry) >= day]
+        near = sorted(df.expiry.unique())[:max_expiries]
+        df = df[df.expiry.isin(near)]
+        w = df[df.expiry == near[0]].pivot_table(index="strike", columns="right", values="ltp").dropna()
+        if w.empty or "CE" not in w or "PE" not in w:
+            continue
+        k0 = (w.CE - w.PE).abs().idxmin()
+        fwd = k0 + w.loc[k0, "CE"] - w.loc[k0, "PE"]
+        df = df[(df.strike - fwd).abs() <= width * fwd]
+        snap = df.assign(ts=day + pd.Timedelta(hours=15, minutes=30), bid=float("nan"), ask=float("nan"), iv=float("nan"),
+                         symbol=symbol, source="bhavcopy")
+        report = save_snapshots(session, snap[["symbol", "ts", "expiry", "strike", "right", "ltp", "bid", "ask", "iv", "oi", "volume", "source"]])
+        days += 1
+        for k, v in report.items():
+            total[k] = total.get(k, 0) + v
+        if days % 100 == 0:
+            log(f"{days} days imported, latest {day.date()}")
+    if not days and not skipped:
+        raise DataError(f"No NSE F&O bhavcopy files for {symbol} found in {path}")
+    log(f"{days} days imported; {skipped} skipped (after {until} or already holding intraday quotes)")
+    return {**total, "days": days, "skipped": skipped}

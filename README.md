@@ -233,6 +233,14 @@ Option files that name each contract in one ticker, as GFDL's daily `GFDLNFO_OPT
 
 `premium_sell_high_iv` is the same condor entered only when at-the-money implied volatility is 18% or more, with the volatility calculation frozen in its settings. The idea came from the April 2025 – March 2026 condors, so its dates are fixed to exclude that sample: development 2022 to September 2024, holdout October 2024 to March 2025, then forward data. Trades less than 22 days apart form one volatility episode; significance counts each episode once, and at least four episodes are needed with none supplying more than half the profit. Where index prices are missing, expiry settlement comes from put-call parity on the expiring options. Import GFDL files for 2022 to March 2025 to test it.
 
+`premium_sell_high_iv_close` tests the same idea entered at the close, so that NSE's free end-of-day F&O bhavcopies can test it on 2016–2023 (holdout January 2024 – March 2025, the 2025-26 sample excluded). Import them with:
+
+```bash
+python -m alpha_lab.cli import-bhavcopy ~/Projects/nse-bhavcopy/data --symbol NIFTY --until 2025-03-31
+```
+
+Both the old (`fo02JAN2023bhav.csv.zip`) and UDiFF (`BhavCopy_NSE_FO_0_0_0_YYYYMMDD_F_0000.csv.zip`) formats are read. Only contracts that traded that day are kept, for the two nearest expiries and strikes within 12% of the forward, stamped 15:30; days already holding intraday quotes are left alone.
+
 `registered diagnose --symbol NIFTY` explains the premium-selling result without changing it, on development and forward data only: implied move (the at-the-money straddle) against realised move per trade, premium collected against payout, entry theta, vega and the cost of a 1% move, the change in implied volatility to the next session, results by regime during and before the trade, and results with spreads two and three times the assumption.
 
 Option history comes from such files, the live collector (or Fyers Prime), so `premium_sell` will mostly show forward results at first. Daily trend holds positions overnight; paper trading does not take overnight positions yet.
