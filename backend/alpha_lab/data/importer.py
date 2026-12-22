@@ -100,8 +100,9 @@ def normalise(df: pd.DataFrame, columns: dict | None = None, dayfirst: bool = Fa
     return out
 
 
-def to_bars(df: pd.DataFrame, volume_is_cumulative: bool = False) -> pd.DataFrame:
-    """Resample ticks or finer bars to 5 minutes. For futures, keep the nearest live contract each day."""
+def to_bars(df: pd.DataFrame, volume_is_cumulative: bool = False, every: str = "5min") -> pd.DataFrame:
+    """Resample ticks or finer bars to `every` (5 minutes, or 1 minute for FUT1/SPT1). For futures, keep the
+    nearest live contract each day."""
     if "expiry" in df:
         live = df[pd.to_datetime(df.expiry) >= df.ts.dt.normalize()]
         near = live.groupby(live.ts.dt.normalize())["expiry"].transform("min")
@@ -114,7 +115,7 @@ def to_bars(df: pd.DataFrame, volume_is_cumulative: bool = False) -> pd.DataFram
     if volume_is_cumulative:
         inc = df.volume.groupby(df.index.normalize()).diff()
         df["volume"] = inc.fillna(df.volume).clip(lower=0)
-    g = df.resample("5min", label="left", closed="left", origin="start_day")
+    g = df.resample(every, label="left", closed="left", origin="start_day")
     if {"open", "high", "low", "close"} <= set(df):
         out = g.agg({"open": "first", "high": "max", "low": "min", "close": "last"})
     elif "ltp" in df:
@@ -131,7 +132,7 @@ def import_bars(session, path, symbol: str, kind: str = "FUT", columns=None, day
                 volume_is_cumulative=False, log=print) -> dict:
     total: dict = {}
     for name, raw in read_frames(path):
-        bars = to_bars(normalise(raw, columns, dayfirst), volume_is_cumulative)
+        bars = to_bars(normalise(raw, columns, dayfirst), volume_is_cumulative, "1min" if kind in ("FUT1", "SPT1") else "5min")
         report = save_bars(session, bars.assign(symbol=symbol, kind=kind, source="import"))
         log(f"{name}: {report['rows_out']} bars stored, {report['rows_in'] - report['rows_out']} rejected")
         for k, v in report.items():

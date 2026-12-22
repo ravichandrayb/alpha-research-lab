@@ -65,6 +65,8 @@ class Data:
     snaps: pd.DataFrame
     cost_rt: float             # futures round trip at the current assumption, bps of notional (recomputed per trade date)
     slippage: float
+    minute: pd.DataFrame = None  # 1-minute bars (futures, or the index standing in for them), for 3-minute research
+    minute_kind: str = ""
 
 
 # ---------------------------------------------------------------- the hypotheses
@@ -392,6 +394,89 @@ def _iv_next(byday, day, exp):
     return _atm_iv(ch, k0, fwd, snap.ts.iloc[0], exp)
 
 
+def three_minute(m: pd.DataFrame) -> pd.DataFrame:
+    """3-minute candles from 1-minute bars, aligned to 09:15, within each session."""
+    g = m.groupby([m.index.normalize(), m.index.floor("3min")])
+    b = g.agg(open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"))
+    b.index = b.index.get_level_values(1)
+    if "expiry" in m:
+        b["expiry"] = g.expiry.last().to_numpy()
+    return b
+
+
+def angle_momentum(D: Data, p: dict) -> pd.DataFrame:
+    """Follow a steep move. On 3-minute candles, a swing high or low is a bar whose high (low) is the highest
+    (lowest) of the `swing` bars either side; it is known only `swing` bars later. At each close from
+    `first` to `last`, the move from the latest known swing point in the same session is measured as
+    points per candle divided by ATR(14) (true range, Wilder), so the angle is atan(that) in degrees, and
+    1 ATR per candle is 45 degrees. A move of `min_bars` to `max_bars` candles from a swing low at
+    `angle` degrees or more is bought; from a swing high at -`angle` or less, sold. Entry at the next
+    candle's open; exit after `hold` candles at the close, at a stop `stop_atr` ATRs away, or at the
+    `flat` candle's close. One position at a time. Returns bps of futures notional per trade."""
+    m = D.minute
+    if m is None or m.empty:
+        return _finish([])
+    b = three_minute(m)
+    if b.empty:
+        return _finish([])
+    day = b.index.normalize()
+    h, l, c, o = b.high.to_numpy(), b.low.to_numpy(), b.close.to_numpy(), b.open.to_numpy()
+    prev_c = pd.Series(c).groupby(day).shift().to_numpy()
+    tr = np.nanmax(np.c_[h - l, np.abs(h - prev_c), np.abs(l - prev_c)], axis=1)
+    atr = pd.Series(tr).ewm(alpha=1 / 14, adjust=False).mean().to_numpy()
+    n, w = len(b), p["swing"]
+    hi = pd.Series(h).rolling(2 * w + 1, center=True).max().to_numpy() == h
+    lo = pd.Series(l).rolling(2 * w + 1, center=True).min().to_numpy() == l
+    t_of = b.index.time
+    first, last, flat = (time.fromisoformat(p[k]) for k in ("first", "last", "flat"))
+    rows, i = [], 0
+    swing_hi = swing_lo = None              # (index, price) of the latest swing known at the current bar
+    dnum = day.to_numpy()
+    while i < n - 1:
+        j = i - w                            # a swing at bar j is confirmed at bar i
+        if j >= 0 and dnum[j] == dnum[i]:
+            if hi[j]:
+                swing_hi = (j, h[j])
+            if lo[j]:
+                swing_lo = (j, l[j])
+        if swing_hi and dnum[swing_hi[0]] != dnum[i]:
+            swing_hi = None
+        if swing_lo and dnum[swing_lo[0]] != dnum[i]:
+            swing_lo = None
+        side = None
+        if first <= t_of[i] <= last and atr[i] > 0:
+            for sw, sgn in ((swing_lo, 1), (swing_hi, -1)):
+                if sw is None:
+                    continue
+                bars = i - sw[0]
+                if p["min_bars"] <= bars <= p["max_bars"]:
+                    ang = math.degrees(math.atan((c[i] - sw[1]) / bars / atr[i]))
+                    if sgn * ang >= p["angle"]:
+                        if side is None or (sw[0] > (swing_lo if side == 1 else swing_hi)[0]):
+                            side, angle_now = sgn, ang
+        if side is None or dnum[i + 1] != dnum[i]:
+            i += 1
+            continue
+        k = i + 1                            # enter at the next candle's open
+        entry, stop = o[k], o[k] - side * p["stop_atr"] * atr[i]
+        exit_px, why, e = None, "time", k
+        while True:
+            if (side == 1 and l[e] <= stop) or (side == -1 and h[e] >= stop):
+                exit_px, why = (min(o[e], stop) if side == 1 else max(o[e], stop)) if e > k else stop, "stop"
+                break
+            if e - k + 1 >= p["hold"] or t_of[e] >= flat or e + 1 >= n or dnum[e + 1] != dnum[e]:
+                exit_px, why = c[e], ("time" if e - k + 1 >= p["hold"] else "session end")
+                break
+            e += 1
+        rt = costs.futures_cost_bps(float(entry), D.symbol, b.index[k].date(), slippage_bps=D.slippage)
+        rows.append({"day": b.index[k].normalize(), "end": b.index[e].normalize(), "gross": side * (exit_px / entry - 1) * 1e4,
+                     "cost": rt, "position": side, "angle": angle_now, "entry_ts": b.index[k], "exit_ts": b.index[e], "why": why})
+        i = e + 1                            # flat again after the exit candle
+    out = _finish(rows)
+    out.attrs["skipped"] = {}
+    return out
+
+
 def _finish(rows) -> pd.DataFrame:
     df = pd.DataFrame(rows, columns=None if rows else ["day", "end", "gross", "cost"])
     if df.empty:
@@ -437,6 +522,12 @@ CATALOG = {d.key: d for d in [
                premium_sell, 300.0,
                {"development": ["2016-01-01", "2023-12-31"], "holdout": ["2024-01-03", "2025-03-31"],
                 "excluded": ["2025-04-01", "registration"], "forward_from": "registration"}),
+    Definition("angle_momentum", "Follow steep moves on the 3-minute chart",
+               "A move that leaves a swing point at a steep angle, measured against the market's own recent range so the "
+               "chart's scale does not matter, signals urgent buying or selling that tends to carry on for a while.",
+               "futures1m", "bps of futures notional per trade",
+               {"bar": "3min", "swing": 3, "atr": 14, "angle": 30.0, "min_bars": 5, "max_bars": 30, "first": "09:30",
+                "last": "14:45", "flat": "15:15", "hold": 10, "stop_atr": 1.5}, angle_momentum, 8.0),
     Definition("put_spread_weekly", "Weekly put credit spread, held all week",
                "Index puts are persistently expensive because funds buy them as crash insurance, and the market drifts up "
                "over time. Held for the whole week, the expected move is larger than in the two-day condor while two legs halve "
@@ -617,10 +708,25 @@ def _slice(t: pd.DataFrame, a, b) -> pd.DataFrame:
     return t[(d >= pd.Timestamp(a)) & (e <= pd.Timestamp(b))]
 
 
-def load_data(session, symbol: str, cfg: ResearchConfig, need_options: bool) -> Data:
+def load_data(session, symbol: str, cfg: ResearchConfig, need_options: bool, need_minute: bool = False) -> Data:
     fut, spot = load_bars(session, symbol, "FUT"), load_bars(session, symbol, "SPOT")
     snaps = load_snapshots(session, symbol) if need_options else pd.DataFrame()
-    return Data(symbol, fut, spot, snaps, 0.0, cfg.slippage_bps)
+    minute, kind = None, ""
+    if need_minute:
+        # Futures 1-minute bars where they exist; otherwise the index's, standing in for the futures price path.
+        minute, kind = load_bars(session, symbol, "FUT1"), "FUT1"
+        if minute.empty:
+            minute, kind = load_bars(session, symbol, "SPT1"), "SPT1"
+    return Data(symbol, fut, spot, snaps, 0.0, cfg.slippage_bps, minute, kind)
+
+
+def data_days(D: Data, kind: str) -> np.ndarray:
+    """The sessions that have the data a hypothesis trades on, for splitting its periods."""
+    if kind == "futures1m":
+        return sessions_of(D.minute.index) if D.minute is not None and len(D.minute) else np.array([], dtype="datetime64[ns]")
+    if kind == "options":
+        return np.unique(D.snaps.ts.dt.normalize().to_numpy()) if len(D.snaps) else np.array([], dtype="datetime64[ns]")
+    return sessions_of(D.fut.index)
 
 
 def trading_days(D: Data) -> np.ndarray:
@@ -638,13 +744,16 @@ def run(session, symbol: str, cfg: ResearchConfig | None = None) -> dict:
     regs = list(session.scalars(select(Registration).where(Registration.symbol == symbol).order_by(Registration.id)))
     if not regs:
         raise ValueError(f"Nothing is registered for {symbol}. Register a hypothesis first.")
-    D = load_data(session, symbol, cfg, any(CATALOG[r.key].data == "options" for r in regs))
+    D = load_data(session, symbol, cfg, any(CATALOG[r.key].data == "options" for r in regs),
+                  any(CATALOG[r.key].data == "futures1m" for r in regs))
     allsess = trading_days(D)
     trades, dev = {}, {}
     for r in regs:
         trades[r.id] = CATALOG[r.key].fn(D, r.params)
         a, b = r.periods["development"]
-        sess = allsess[(allsess >= np.datetime64(a)) & (allsess <= np.datetime64(b))]
+        own = data_days(D, CATALOG[r.key].data)
+        own = own if len(own) else allsess
+        sess = own[(own >= np.datetime64(a)) & (own <= np.datetime64(b))]
         dt = _slice(trades[r.id], a, b)
         dev[r.id] = _summary(dt, sess, cfg, CATALOG[r.key].target)
         if "brokerage_rs" in dt and len(dt):
@@ -677,6 +786,8 @@ def run(session, symbol: str, cfg: ResearchConfig | None = None) -> dict:
             status = "Rejected on development data"
         tt = trades[r.id]
         res = {"skipped": dict(tt.attrs.get("skipped", {})), "status": status,
+               "prices": ({"FUT1": "1-minute futures bars", "SPT1": "1-minute index bars standing in for futures (futures costs charged)"}
+                          .get(D.minute_kind, "none: import or fetch 1-minute bars") if CATALOG[r.key].data == "futures1m" else None),
                "assumed_spread_trades": int(tt["assumed_spread"].sum()) if "assumed_spread" in tt else 0, "development": s, "q": float(q[r.id]), "gates": {k: {"passed": bool(v[0]), "detail": v[1]} for k, v in g.items()},
                "forward": fwd, "evaluated": now_ist().isoformat(), "edge_for_power": CATALOG[r.key].target}
         r.result = res
@@ -741,6 +852,8 @@ def format_report(d: dict) -> str:
             L.append("  Lots per order (brokerage is ₹20 an order whatever its size; the headline is 1): "
                      + "; ".join(f"{x['lots']} lot{'s' if x['lots'] > 1 else ''}: costs {x['cost']:.0f}, net {fx(x['net'])} (t {fx(x['t'], 2)})"
                                  for x in s.get("lots", [])) + ".")
+        if res.get("prices"):
+            L.append(f"  Prices: {res['prices']}.")
         if res.get("assumed_spread_trades"):
             L.append(f"  {res['assumed_spread_trades']} trades were priced from last trades with an assumed half-spread of "
                      f"₹{ASSUMED_HALF[0]:.2f} or {ASSUMED_HALF[1]:.1%} of the price, because the data has no bid or ask.")

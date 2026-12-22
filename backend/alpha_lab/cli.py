@@ -196,7 +196,8 @@ def main(argv=None):
     sub.add_parser("features", help="list feature names")
     x = sub.add_parser("import-bars", help="futures or spot history: CSV, Parquet, zip or folder")
     x.add_argument("path"), x.add_argument("--symbol", required=True, choices=SYMBOLS)
-    x.add_argument("--kind", default="FUT", choices=["FUT", "SPOT"])
+    x.add_argument("--kind", default="FUT", choices=["FUT", "SPOT", "FUT1", "SPT1"],
+                   help="FUT/SPOT: 5-minute bars; FUT1/SPT1: 1-minute bars (for 3-minute research)")
     x.add_argument("--cumulative-volume", action="store_true", help="volume is the day's running total")
     y = sub.add_parser("import-options", help="option quotes: CSV, Parquet, zip or folder")
     y.add_argument("path"), y.add_argument("--symbol", required=True, choices=SYMBOLS)
@@ -215,6 +216,7 @@ def main(argv=None):
     fy.add_argument("--to", dest="end", help="last date (default: yesterday)")
     fy.add_argument("--options", action="store_true", help="also near-the-money option candles with IV (needs FYERS Prime)")
     fy.add_argument("--strikes", type=int, default=10, help="strikes either side of the index range (with --options)")
+    fy.add_argument("--minute", action="store_true", help="1-minute index and futures bars (FUT1/SPT1) for 3-minute research")
     sub.add_parser("fyers-login", help="sign in to FYERS and save today's access token")
     sub.add_parser("kite-login", help="sign in to Kite and save today's access token")
     v = sub.add_parser("live", help="collect and paper trade through the session")
@@ -295,7 +297,7 @@ def main(argv=None):
         from .data.fyers import Backfill, QuotaReached, connect
         end = date.fromisoformat(a.end) if a.end else date.today() - timedelta(days=1)
         start = date.fromisoformat(a.start) if a.start else end - timedelta(days=730)
-        bf = Backfill(connect(), S)
+        bf = Backfill(connect(), S, minute=a.minute)
         for sym in a.symbols:
             try:
                 print(sym, json.dumps(bf.run(sym, start, end, a.options, a.strikes)))
