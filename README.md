@@ -231,6 +231,8 @@ The rules:
 
 Option files that name each contract in one ticker, as GFDL's daily `GFDLNFO_OPTIONS_DDMMYYYY.zip` files do (`NIFTY03JUL2522800PE.NFO`), are split into expiry, strike and type automatically, with day-first dates; a folder is read with its subfolders, and other underlyings in the same file are skipped. Without bid and ask, `premium_sell` fills at the last trade less or plus an assumed half-spread (₹0.10 or 0.5% of the price, whichever is larger) and the report counts those trades.
 
+`registered diagnose --symbol NIFTY` explains the premium-selling result without changing it, on development and forward data only: implied move (the at-the-money straddle) against realised move per trade, premium collected against payout, entry theta, vega and the cost of a 1% move, the change in implied volatility to the next session, results by regime during and before the trade, and results with spreads two and three times the assumption.
+
 Option history comes from such files, the live collector (or Fyers Prime), so `premium_sell` will mostly show forward results at first. Daily trend holds positions overnight; paper trading does not take overnight positions yet.
 
 ### Research observations
