@@ -97,3 +97,41 @@ def test_trades_crossing_a_period_boundary_belong_to_neither():
     t = prereg._finish([{"day": pd.Timestamp("2026-01-05"), "end": pd.Timestamp("2026-01-07"), "gross": 1.0, "cost": 0.1},
                         {"day": pd.Timestamp("2026-01-02"), "end": pd.Timestamp("2026-01-02"), "gross": 1.0, "cost": 0.1}])
     assert len(prereg._slice(t, "2026-01-01", "2026-01-06")) == 1
+
+
+def test_gfdl_files_import_and_price_from_last_trades(tmp_path):
+    """GFDL-style daily zips in month folders: one ticker per contract, day-first dates, no bid or ask."""
+    import zipfile
+    from alpha_lab.data.importer import import_options
+    from alpha_lab.data.store import load_snapshots, save_bars
+    bars, snaps = synthetic.simulate(symbols=("NIFTY", "BANKNIFTY"), sessions=120, seed=11)
+    snaps = snaps.assign(symbol="NIFTY")                      # the simulated chain belongs to the first symbol
+    first = bars[bars.symbol == "BANKNIFTY"].assign(symbol="NIFTY") if "NIFTY" not in set(snaps.symbol) else None
+    S = make_session(f"sqlite:///{tmp_path}/g.db")
+    with S() as s:
+        save_bars(s, bars[bars.symbol == snaps.symbol.iloc[0]] if first is None else first)
+    t = snaps.ts - pd.Timedelta(seconds=1)                     # GFDL stamps a minute bar at its last second
+    tick = ("NIFTY" + pd.to_datetime(snaps.expiry).dt.strftime("%d%b%y").str.upper()
+            + snaps.strike.astype(int).astype(str) + snaps.right + ".NFO")
+    gfdl = pd.DataFrame({"Ticker": tick, "Date": t.dt.strftime("%d/%m/%Y"), "Time": t.dt.strftime("%H:%M:%S"),
+                         "Open": snaps.ltp, "High": snaps.ltp, "Low": snaps.ltp, "Close": snaps.ltp,
+                         "Volume": snaps.volume, "Open Interest": snaps.oi})
+    other = gfdl.head(50).assign(Ticker=lambda d: d.Ticker.str.replace("NIFTY", "BANKNIFTY", n=1))
+    gfdl = pd.concat([gfdl, other])
+    for day, g in gfdl.groupby("Date"):
+        d = pd.to_datetime(day, dayfirst=True)
+        folder = tmp_path / "2025" / d.strftime("%b_%Y").upper()
+        folder.mkdir(parents=True, exist_ok=True)
+        name = f"GFDLNFO_OPTIONS_{d:%d%m%Y}"
+        with zipfile.ZipFile(folder / f"{name}.zip", "w") as z:
+            z.writestr(f"{name}.csv", g.to_csv(index=False))
+    with S() as s:
+        import_options(s, tmp_path / "2025", "NIFTY", log=lambda *_: None)
+        got = load_snapshots(s, "NIFTY")
+        assert len(got) and got.bid.isna().all() and set(got.right) == {"CE", "PE"}
+        # Day-first: every stored expiry is a real expiry of the simulated chain, never a swapped day and month.
+        assert set(pd.to_datetime(got.expiry).dt.date) <= set(pd.to_datetime(snaps.expiry).dt.date)
+        assert (got.ts.dt.minute % 5 == 0).all()
+        D = prereg.load_data(s, "NIFTY", prereg.ResearchConfig(symbol="NIFTY"), True)
+    t = prereg.premium_sell(D, {"sessions_before": 2, "entry": "10:00", "short_em": .6, "wing_em": .4})
+    assert len(t) >= 2 and t.assumed_spread.all() and (t.cost > 0).all()
