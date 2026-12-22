@@ -311,3 +311,16 @@ def test_put_spreads_respect_their_limits(S):
         m = prereg.register(s, "NIFTY", "put_spread_monthly")
     assert r.params["cycle"] == "weekly" and r.periods["development"][0] == "2019-03-01"
     assert m.params["cycle"] == "monthly" and m.periods["holdout"] == ["2024-01-03", "2025-03-31"]
+
+
+def test_stability_periods_cover_history_with_only_option_prices():
+    idx = pd.date_range("2025-01-06 09:15", periods=3, freq="5min")
+    snaps = pd.DataFrame({"ts": pd.to_datetime(["2019-03-04 15:30", "2019-03-05 15:30", "2025-01-06 15:30"])})
+    D = prereg.Data("NIFTY", pd.DataFrame({"close": 1.0}, index=idx), pd.DataFrame(), snaps, 0.0, 1.0)
+    days = pd.DatetimeIndex(prereg.trading_days(D)).strftime("%Y-%m-%d").tolist()
+    assert days == ["2019-03-04", "2019-03-05", "2025-01-06"]
+    sess = pd.date_range("2019-03-01", "2019-09-01", freq="B")
+    t = prereg._finish([{"day": d, "end": d, "gross": 5.0, "cost": 1.0} for d in sess[::10]])
+    sess = sess.to_numpy()
+    s = prereg._summary(t, sess, prereg.ResearchConfig(symbol="NIFTY"), 1.0)
+    assert s["blocks_positive"] >= 4

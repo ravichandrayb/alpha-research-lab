@@ -623,6 +623,15 @@ def load_data(session, symbol: str, cfg: ResearchConfig, need_options: bool) -> 
     return Data(symbol, fut, spot, snaps, 0.0, cfg.slippage_bps)
 
 
+def trading_days(D: Data) -> np.ndarray:
+    """Every session with futures bars or option prices. History before the futures bars (2016-2024 from
+    end-of-day option files) must still be split into periods for the stability check."""
+    days = [sessions_of(D.fut.index)]
+    if len(D.snaps):
+        days.append(np.unique(D.snaps.ts.dt.normalize().to_numpy()))
+    return np.unique(np.concatenate(days))
+
+
 def run(session, symbol: str, cfg: ResearchConfig | None = None) -> dict:
     """Evaluate every registration for `symbol`. The holdout is opened at most once per registration."""
     cfg = cfg or ResearchConfig(symbol=symbol)
@@ -630,7 +639,7 @@ def run(session, symbol: str, cfg: ResearchConfig | None = None) -> dict:
     if not regs:
         raise ValueError(f"Nothing is registered for {symbol}. Register a hypothesis first.")
     D = load_data(session, symbol, cfg, any(CATALOG[r.key].data == "options" for r in regs))
-    allsess = sessions_of(D.fut.index)
+    allsess = trading_days(D)
     trades, dev = {}, {}
     for r in regs:
         trades[r.id] = CATALOG[r.key].fn(D, r.params)
