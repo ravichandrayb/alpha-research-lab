@@ -52,6 +52,24 @@ class OptionSnapshot(Base):
     source = Column(String(20), nullable=False)
 
 
+class OptionBar(Base):
+    """1-minute OHLC of one option contract, stamped at the minute's start, for exits that must know
+    whether a target or a stop was touched first."""
+    __tablename__ = "option_bars"
+    symbol = Column(String(20), primary_key=True)
+    ts = Column(DateTime, primary_key=True)
+    expiry = Column(Date, primary_key=True)
+    strike = Column(Float, primary_key=True)
+    right = Column("option_right", String(2), primary_key=True)
+    open = Column(Float, nullable=False)
+    high = Column(Float, nullable=False)
+    low = Column(Float, nullable=False)
+    close = Column(Float, nullable=False)
+    volume = Column(Float)
+    oi = Column(Float)
+    source = Column(String(20), nullable=False)
+
+
 class FutureQuote(Base):
     """Top of the book for the near future, recorded by the live collector, to measure the real spread."""
     __tablename__ = "future_quotes"

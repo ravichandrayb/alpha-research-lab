@@ -202,6 +202,9 @@ def main(argv=None):
     y = sub.add_parser("import-options", help="option quotes: CSV, Parquet, zip or folder")
     y.add_argument("path"), y.add_argument("--symbol", required=True, choices=SYMBOLS)
     y.add_argument("--every", default="5min")
+    ob = sub.add_parser("import-option-bars", help="1-minute option OHLC (GFDL or similar), nearest expiry near the money")
+    ob.add_argument("path"), ob.add_argument("--symbol", required=True, choices=SYMBOLS)
+    ob.add_argument("--width", type=float, default=.03, help="strikes within this share of the forward (default 3%%)")
     bc = sub.add_parser("import-bhavcopy", help="end-of-day index option prices from NSE F&O bhavcopy files (old or UDiFF)")
     bc.add_argument("path"), bc.add_argument("--symbol", required=True, choices=SYMBOLS)
     bc.add_argument("--until", help="last date to import, e.g. 2025-03-31")
@@ -359,6 +362,10 @@ def main(argv=None):
         from .cost_report import format_report, report
         with S() as s:
             print(format_report(report(s, a.symbol, hypothesis_id=a.hypothesis)))
+    elif a.cmd == "import-option-bars":
+        from .data.importer import import_option_bars
+        with S() as s:
+            print(json.dumps(import_option_bars(s, a.path, a.symbol, a.width), indent=2))
     elif a.cmd == "import-bhavcopy":
         from .data.importer import import_bhavcopy
         with S() as s:

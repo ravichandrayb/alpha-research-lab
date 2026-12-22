@@ -10,7 +10,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.dialects import postgresql, sqlite
 
 from ..config import BAR_MINUTES
-from ..db import Bar, OptionSnapshot
+from ..db import Bar, OptionBar, OptionSnapshot
 from .options import chain_metrics
 
 BAR = pd.Timedelta(minutes=BAR_MINUTES)
@@ -200,3 +200,35 @@ def has_mixed_sources(session) -> bool:
 
 def last_bar_ts(session, symbol: str) -> datetime | None:
     return session.scalar(select(func.max(Bar.ts)).where(Bar.symbol == symbol, Bar.kind == "FUT"))
+
+
+OBAR_COLS = ["symbol", "ts", "expiry", "strike", "right", "open", "high", "low", "close", "volume", "oi", "source"]
+
+
+def save_option_bars(session, df: pd.DataFrame) -> dict:
+    df = df.copy()
+    df["ts"] = naive_ist(df["ts"])
+    keys = ["symbol", "ts", "expiry", "strike", "right"]
+    px = df[["open", "high", "low", "close"]]
+    bad = (df[keys].isna().any(axis=1) | ~df.right.isin(["CE", "PE"]) | px.isna().any(axis=1) | (px < 0).any(axis=1)
+           | (df.high < px.max(axis=1) - 1e-9) | (df.low > px.min(axis=1) + 1e-9))
+    good = df[~bad].drop_duplicates(keys, keep="last")
+    good = good.assign(ts=[t.to_pydatetime() for t in good.ts])
+    recs = [{("option_right" if k == "right" else k): v for k, v in r.items()} for r in _records(good, OBAR_COLS)]
+    _upsert(session, OptionBar, recs, ["symbol", "ts", "expiry", "strike", "option_right"])
+    session.commit()
+    return {"rows_in": len(df), "rejected": int(bad.sum()), "rows_out": len(good)}
+
+
+def load_option_bars(session, symbol: str, start=None, end=None) -> pd.DataFrame:
+    o = OptionBar
+    q = select(o.ts, o.expiry, o.strike, o.right, o.open, o.high, o.low, o.close).where(o.symbol == symbol).order_by(o.ts)
+    if start is not None:
+        q = q.where(o.ts >= start)
+    if end is not None:
+        q = q.where(o.ts <= end)
+    df = pd.DataFrame(session.execute(q).all(), columns=["ts", "expiry", "strike", "right", "open", "high", "low", "close"])
+    df["ts"] = pd.to_datetime(df.ts)
+    for c in ("strike", "open", "high", "low", "close"):
+        df[c] = df[c].astype(float)
+    return df

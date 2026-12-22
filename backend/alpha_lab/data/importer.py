@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from .store import DataError, naive_ist, save_bars, save_snapshots
+from .store import DataError, naive_ist, save_bars, save_option_bars, save_snapshots
 
 ALIASES = {
     "ts": ["ts", "timestamp", "datetime", "date_time", "exchange_timestamp"],
@@ -248,3 +248,45 @@ def import_bhavcopy(session, path, symbol: str, until=None, max_expiries: int = 
         raise DataError(f"No NSE F&O bhavcopy files for {symbol} found in {path}")
     log(f"{days} days imported; {skipped} skipped (after {until} or already holding intraday quotes)")
     return {**total, "days": days, "skipped": skipped}
+
+
+
+def import_option_bars(session, path, symbol: str, width: float = .03, columns=None, dayfirst=False, log=print) -> dict:
+    """1-minute option OHLC for the nearest expiry, strikes within `width` of the day's forward. GFDL files
+    (one packed ticker per contract, a bar stamped at its last second) and ordinary files with expiry,
+    strike, right and OHLC columns are read. Bars are stamped at the minute's start."""
+    total: dict = {}
+    for name, raw in read_frames(path):
+        df = normalise(raw, columns, dayfirst)
+        if "underlying" in df:
+            df = df[df.underlying == symbol]
+        if df.empty:
+            continue
+        if not {"expiry", "strike", "right", "open", "high", "low", "close"} <= set(df):
+            raise DataError(f"{name}: option bars need expiry, strike, right and open/high/low/close")
+        df = df.assign(ts=df.ts.dt.floor("1min"), expiry=pd.to_datetime(df.expiry).dt.date)
+        out = []
+        for day, g in df.groupby(df.ts.dt.normalize()):
+            g = g[pd.to_datetime(g.expiry) >= day]
+            if g.empty:
+                continue
+            g = g[g.expiry == g.expiry.min()]
+            w = g.pivot_table(index=["ts", "strike"], columns="right", values="close", aggfunc="last").dropna()
+            if w.empty or "CE" not in w or "PE" not in w:
+                continue
+            w = w.assign(d=(w.CE - w.PE).abs(), f=w.index.get_level_values("strike") + w.CE - w.PE).reset_index()
+            fwd = float(w.sort_values("d").drop_duplicates("ts").f.median())
+            out.append(g[(g.strike - fwd).abs() <= width * fwd])
+        if not out:
+            continue
+        bars = pd.concat(out)
+        for c in ("volume", "oi"):
+            if c not in bars:
+                bars[c] = float("nan")
+        report = save_option_bars(session, bars.assign(symbol=symbol, source="import"))
+        log(f"{name}: {report['rows_out']:,} option bars stored")
+        for k, v in report.items():
+            total[k] = total.get(k, 0) + v
+    if not total:
+        raise DataError(f"No option bars for {symbol} found in {path}")
+    return total
