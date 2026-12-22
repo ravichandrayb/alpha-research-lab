@@ -81,6 +81,9 @@ def live_loop(S, symbols, once=False):
                     time.sleep(max(0, 304 - (now_ist() - slot).total_seconds()))
                 slot = slot + timedelta(minutes=5)
             if once or slot != done:
+                # Entries happen at the open of the new bar, so the spread is sampled right now as well.
+                for s in symbols:
+                    _try(f"{s} futures quote", lambda: col.quote_future(s, now_ist()))
                 for s in need:
                     # Kite can publish a finished bar a few seconds late, so ask again before giving up.
                     for attempt in range(1 if once else 4):
@@ -133,12 +136,34 @@ def print_failures(S, job_id=None, every=False):
                        ("  ...and significant before costs", "real_before_costs_only"), ("Mostly market drift", "mostly_drift"),
                        ("Too little data to detect a cost-sized edge", "underpowered")):
         print(f"  {label:<40}{m[key]:>4}")
+    fx = lambda x, d=1: "  n/a" if x is None else f"{x:+.{d}f}"
+    prior = (job.summary or {}).get("prior_runs") or []
+    if prior:
+        print("\nThis data was searched before")
+        for p in prior:
+            ch = "; ".join(f"{k} {v[0]} -> {v[1]}" for k, v in p["changed"].items()) or "same settings"
+            print(f"  Job {p['job']}: {ch}")
+        print("  Every re-search counts. Ideas already tested on the holdout cannot pass on it again.")
+    print("\nGross and net, judged separately on fresh data")
+    for k, n in m["by_edge"].items():
+        print(f"  {k:<44}{n:>4}")
+    if m["inconclusive"]:
+        print("\nWhy the inconclusive ones are inconclusive (main reason; a candidate can have several)")
+        for k, n in m["inconclusive"].items():
+            print(f"  {k:<44}{n:>4}   (all flags: {m['inconclusive_flags'].get(k, n)})")
     if m["families"]:
-        print(f"\nFamilies of related candidates ({len(m['families'])} independent ideas)")
+        print(f"\nFamily-level validation: {len(m['families'])} independent ideas, each judged by its lead")
+        print(f"  {'Fam':>3} {'Lead':>5} {'Vars':>5} {'Overlap':>8} {'Trades':>7} {'Gross':>7} {'Net':>7} {'Net 90% range':>16} {'FDR':>6}  Verdict")
         for f in m["families"]:
-            if f["size"] > 1:
-                why = ", ".join(x for x, v in (("conditions", f["max_conditions"]), ("trades", f["max_overlap"]), ("results", f["max_correlation"])) if v is not None and v >= .5)
-                print(f"  Family {f['family']} ({f['size']} candidates, lead #{f['lead_id']}): share {', '.join(f['shared']) or 'no single condition'}; overlap in {why or 'several ways'}")
+            v, L = f["lead"]["validation"] or {}, f["lead"]
+            iv = v.get("interval") or {}
+            rng = f"{fx(iv.get('low'))} to {fx(iv.get('high'))}" if iv.get("low") is not None else "n/a"
+            ov = "" if f["max_overlap"] is None else f"{f['max_overlap']:.0%}"
+            q = "" if L.get("q") is None else f"{L['q']:.2f}"
+            print(f"  {f['family']:>3} #{f['lead_id']:<4} {f['variants']:>5} {ov:>8} {v.get('trades') or 0:>7} {fx(v.get('gross')):>7} {fx(v.get('net')):>7} "
+                  f"{rng:>16} {q:>6}  {(L.get('edge') or {}).get('label', '')}")
+        print("  Vars: variants grouped with the lead. Overlap: most shared entries between the lead and a variant.\n"
+              "  FDR: false-discovery rate across families; only leads are tested.")
     if every:
         f = lambda x, d=1: "n/a" if x is None else f"{x:+.{d}f}"
         print()
@@ -147,10 +172,13 @@ def print_failures(S, job_id=None, every=False):
                 continue
             c, s_ = d["costs"], d["sample"]
             dr = d["drift"]
+            inc = d.get("inconclusive")
             print(f"#{d['id']} {d['title']}\n   {d['cause_label']} (failed: {d['failed_gate_name']}). {d['verdict']['label']}. "
                   f"Before costs {f(c['gross'])} bps (holding alone {f(dr['baseline'])}), after {f(c['net'])}; {s_['trades']} trades"
                   + (f", would need about {s_['trades_needed']:,} ({s_['sessions_needed']:,} sessions)" if s_["trades_needed"] and s_["sessions_needed"] and s_["trades_needed"] > s_["trades"] else "")
-                  + (f"; smallest detectable edge {s_['mde']:.1f} bps" if s_["mde"] else "") + ".")
+                  + (f"; smallest detectable edge {s_['mde']:.1f} bps" if s_["mde"] else "") + "."
+                  + (f"\n   Edge: {d['edge']['label']}." if d.get("edge") else "")
+                  + (f" Inconclusive: {'; '.join(r['label'].lower() for r in inc['reasons'])}." if inc else ""))
 
 
 def _try(what, fn):
@@ -201,6 +229,7 @@ def main(argv=None):
     ob.add_argument("--note", default="")
     co = sub.add_parser("costs", help="what a round trip costs, item by item")
     co.add_argument("--symbol", default="BANKNIFTY", choices=SYMBOLS)
+    co.add_argument("--hypothesis", type=int, help="also show the spread at this hypothesis's trade times")
     fa = sub.add_parser("failures", help="why a job's hypotheses failed")
     fa.add_argument("--job", type=int, help="job number (default: the latest finished job)")
     fa.add_argument("--all", action="store_true", help="list every candidate, not only the summary")
@@ -315,7 +344,7 @@ def main(argv=None):
     elif a.cmd == "costs":
         from .cost_report import format_report, report
         with S() as s:
-            print(format_report(report(s, a.symbol)))
+            print(format_report(report(s, a.symbol, hypothesis_id=a.hypothesis)))
     elif a.cmd == "failures":
         print_failures(S, a.job, a.all)
     elif a.cmd == "purge-synthetic":

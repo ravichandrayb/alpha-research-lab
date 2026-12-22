@@ -62,7 +62,11 @@ class ResearchConfig:
     # Costs. "current" prices all history at today's rates: the question is whether the
     # edge would pay now, not whether it paid before STT went up. "historical" uses each date's rates.
     cost_mode: str = "current"
-    slippage_bps: float = 1.0             # per side, futures: half-spread plus impact
+    slippage_bps: float = 1.0             # per side: half the spread PLUS impact, used while the spread is unmeasured
+    spread_source: str = "auto"           # auto: measured once enough quotes are recorded; or "assumed", "measured"
+    impact_bps: float = 0.25              # per side, added to the MEASURED half-spread only
+    min_quotes: int = 1000                # recorded futures quotes needed before "auto" uses them
+    min_quote_sessions: int = 10
     lots: int = 1
 
     def to_dict(self) -> dict:
@@ -91,5 +95,9 @@ class ResearchConfig:
             raise ValueError("embargo_sessions must be at least 1")
         if self.slippage_bps < 0 or self.lots < 1:
             raise ValueError("slippage_bps must be >= 0 and lots >= 1")
+        if self.spread_source not in ("auto", "assumed", "measured"):
+            raise ValueError("spread_source must be 'auto', 'assumed' or 'measured'")
+        if self.impact_bps < 0:
+            raise ValueError("impact_bps must be >= 0")
         if self.cost_mode not in ("current", "historical"):
             raise ValueError("cost_mode must be 'current' or 'historical'")

@@ -18,8 +18,8 @@ def score_all(proposals: list[tuple[str, list]], feats: pd.DataFrame, fwd: dict,
     day = pd.factorize(feats.index.normalize())[0]
     nd = day.max() + 1
     cache: dict = {}
-    # The mean cost is subtracted per trade; charges vary by well under 0.1 bps between bars.
-    c = float(np.nanmean(cost))
+    # Mean cost per holding period: the exit spread depends on when a trade leaves.
+    c = {h: float(np.nanmean(cost[h])) for h in cfg.horizons} if isinstance(cost, dict) else {h: float(np.nanmean(cost)) for h in cfg.horizons}
     ret = {h: np.nan_to_num(fwd[h] * 1e4) for h in cfg.horizons}
     valid = {h: ~np.isnan(fwd[h]) for h in cfg.horizons}
     # Simply holding: every conditional result is compared with this, so drift is not mistaken for discovery.
@@ -47,7 +47,7 @@ def score_all(proposals: list[tuple[str, list]], feats: pd.DataFrame, fwd: dict,
             if se <= 0:
                 continue
             for direction in (1, -1):
-                rows.append((i, engine, direction, h, tot, days, direction * mean, (direction * mean - c) / se, direction * mean / se,
+                rows.append((i, engine, direction, h, tot, days, direction * mean, (direction * mean - c[h]) / se, direction * mean / se,
                              direction * (mean - base[h]) / se))
         if progress and i % 500 == 0:
             progress(i / len(proposals))
@@ -107,7 +107,7 @@ def shortlist(scores: pd.DataFrame, proposals, feats, cfg, keep: set[int]) -> pd
     return scores.loc[list(dict.fromkeys(picked))]
 
 
-def coverage(scores: pd.DataFrame, chosen: pd.DataFrame, feats: pd.DataFrame, fwd: dict, cost: float) -> list[dict]:
+def coverage(scores: pd.DataFrame, chosen: pd.DataFrame, feats: pd.DataFrame, fwd: dict, cost) -> list[dict]:
     """For every direction and holding period: how much was searched, how good the best was, and
     how much simply holding would have made (the drift every conditional result competes with)."""
     day = feats.index.normalize().to_numpy()
@@ -116,7 +116,7 @@ def coverage(scores: pd.DataFrame, chosen: pd.DataFrame, feats: pd.DataFrame, fw
         ok = ~np.isnan(fwd[h])
         base, base_t, _ = daily_t(d * fwd[h][ok] * 1e4, day[ok])
         out.append({"direction": "long" if d > 0 else "short", "horizon": int(h), "minutes": int(h) * 5, "tested": int(len(g)),
-                    "baseline_bps": base, "baseline_t": base_t, "cost_bps": cost,
+                    "baseline_bps": base, "baseline_t": base_t, "cost_bps": float(np.nanmean(cost[h])) if isinstance(cost, dict) else cost,
                     "best_gross_bps": float(g.gross_bps.max()), "best_t_gross": float(g.t_gross.max()),
                     "median_t_gross": float(g.t_gross.median()), "beat_zero": int((g.q_gross <= .10).sum()),
                     "real_before_costs": int((g.q_excess <= .10).sum()),

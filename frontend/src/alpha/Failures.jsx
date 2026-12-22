@@ -43,7 +43,11 @@ export function Diagnosis({ d }) {
     ['Family', !d.family ? 'n/a' : d.family.size === 1 ? 'An independent idea: no other candidate was similar.'
       : d.family.lead ? `Leads a family of ${d.family.size} similar candidates; only the lead is tested for significance on fresh data.`
         : `One of ${d.family.size} variations of candidate ${d.family.lead_id}, which was tested in its place.`],
-    ['How sure', d.verdict.detail],
+    ['Gross and net', !d.edge || d.edge.gross == null ? 'n/a' : `${d.edge.label}. Before costs ${bps(d.edge.gross)}`
+      + (d.edge.gross_low != null ? ` (90% range ${bps(d.edge.gross_low)} to ${bps(d.edge.gross_high)})` : '')
+      + `, after costs ${bps(d.edge.net)}` + (d.edge.net_low != null ? ` (${bps(d.edge.net_low)} to ${bps(d.edge.net_high)})` : '')
+      + (d.edge.excess != null ? `; ${bps(d.edge.excess)} better than simply holding.` : '.')],
+    ['How sure', d.verdict.detail + (d.inconclusive ? ` Inconclusive because: ${d.inconclusive.reasons.map((r) => r.detail).join(' ')}` : '')],
   ]
   return (
     <dl className="divide-y divide-slate-700">
@@ -66,10 +70,34 @@ function Costs({ symbol, b }) {
         {COST_ROWS.map(([k, label]) => <tr key={k}><Td className="text-white">{label}</Td><Td right>{(b[k] ?? 0).toFixed(2)}</Td></tr>)}
         <tr><Td className="font-semibold text-white">Total</Td><Td right className="font-semibold text-white">{b.total.toFixed(2)}</Td></tr>
       </Table>
+      <p className="mt-3 text-sm text-slate-400">The assumed slippage already covers crossing the spread (half the spread plus impact, each side). A measured spread replaces it; it is never added on top.</p>
       <Load q={q}>{(r) => (
-        <div className="mt-4 space-y-2 text-sm text-slate-300">
-          <p>{r.measured_spread ? `Measured over ${int(r.measured_spread.quotes)} futures quotes, the half-spread is ${r.measured_spread.median.toFixed(2)} bps (90th percentile ${r.measured_spread.p90.toFixed(2)}), against ${r.assumed_slippage_per_side} bp assumed per side.`
-            : 'The futures spread has not been measured yet. Leave `live` running in market hours: it records the bid and ask every 5 minutes.'}</p>
+        <div className="mt-4 space-y-4 text-sm text-slate-300">
+          {r.measured_spread ? (
+            <>
+              <p>Measured futures spread, (ask − bid) / mid, over {int(r.measured_spread.quotes)} quotes in {r.measured_spread.sessions} sessions: median {r.measured_spread.full.median.toFixed(2)} bps,
+                90th percentile {r.measured_spread.full.p90.toFixed(2)}, 95th {r.measured_spread.full.p95.toFixed(2)}. One crossing costs half of that.
+                With the measured median plus {r.impact_per_side} bp impact each side, a round trip costs {r.measured_total.toFixed(2)} bps.
+                {r.execution.source === 'measured' ? ' Jobs now use the measured spread at each trade\'s entry and exit time.' : ` Jobs switch to it after ${int(r.min_quotes)} quotes over ${r.min_sessions} sessions.`}</p>
+              {r.profile && (
+                <div className="grid gap-4 lg:grid-cols-2">
+                  <Table head={['Time of day', R('Median'), R('p90'), R('Quotes')]}>
+                    {r.profile.by_time.map((x) => <tr key={x.slot}><Td>{x.slot}</Td><Td right>{x.median.toFixed(2)}</Td><Td right>{x.p90.toFixed(2)}</Td><Td right>{int(x.n)}</Td></tr>)}
+                  </Table>
+                  <div className="space-y-4">
+                    <Table head={['Part of day', R('Median'), R('p90')]}>
+                      {r.profile.by_part.map((x) => <tr key={x.part}><Td>{x.part}</Td><Td right>{x.median.toFixed(2)}</Td><Td right>{x.p90.toFixed(2)}</Td></tr>)}
+                    </Table>
+                    {r.profile.by_regime && <Table head={['Volatility', R('Median'), R('p90')]}>
+                      {r.profile.by_regime.map((x) => <tr key={x.regime}><Td>{x.regime}</Td><Td right>{x.median.toFixed(2)}</Td><Td right>{x.p90.toFixed(2)}</Td></tr>)}
+                    </Table>}
+                  </div>
+                </div>
+              )}
+              {r.profile && <p className="text-slate-400">{r.profile.note}</p>}
+              {r.signals?.paper && <p>At paper-trade entries the median full spread was {r.signals.paper.entry.median.toFixed(2)} bps over {r.signals.paper.entry.n} trades.</p>}
+            </>
+          ) : <p>The futures spread has not been measured yet. Leave `live` running in market hours: it records the bid and ask twice per 5-minute bar. Jobs switch to the measured spread after {int(r.min_quotes)} quotes over {r.min_sessions} sessions.</p>}
           {r.option_route && <p>The same exposure through one at-the-money option would cost about {r.option_route.CE.total.toFixed(1)} bps (call) or {r.option_route.PE.total.toFixed(1)} bps (put), from the latest recorded quotes, before time decay.</p>}
         </div>
       )}</Load>
@@ -93,19 +121,22 @@ function Coverage({ rows }) {
 }
 
 function Families({ fams, onOpen }) {
-  const shown = fams.filter((f) => f.size > 1)
   return (
-    <Card title={`${fams.length} independent ideas`} note="Candidates that share conditions, enter on the same bars or move together on the discovery period are one idea. Only each family's lead is tested for significance on fresh data.">
-      {shown.length === 0 ? <p className="text-sm text-slate-400">Every candidate was an independent idea.</p> : (
-        <Table head={['Family', R('Size'), 'Shared conditions', 'Lead', '']}>
-          {shown.map((f) => (
+    <Card title={`Family-level validation: ${fams.length} independent ideas`} note="Candidates that share conditions, enter on the same bars or move together on the discovery period are one idea, judged by its lead (the strongest on discovery data, chosen before validation). Overlap is the most entries the lead shares with any variant.">
+      <Table head={['Lead', R('Variants'), R('Overlap'), R('Trades'), R('Before costs'), R('After costs'), R('After-cost 90% range'), R('FDR'), 'Gross and net', '']}>
+        {fams.map((f) => {
+          const v = f.lead.validation || {}, iv = v.interval || {}
+          return (
             <tr key={f.family}>
-              <Td className="text-white">{f.family}</Td><Td right>{f.size}</Td><Td>{f.shared.join(', ') || 'none in common; similar trades or results'}</Td>
-              <Td className="min-w-[16rem]">{f.lead_title}</Td><Td><Button onClick={() => onOpen(f.lead_id)}>Lead report</Button></Td>
+              <Td className="min-w-[18rem] text-white">{f.lead_title}{f.shared.length > 0 && f.size > 1 && <div className="text-slate-400">Shared: {f.shared.join(', ')}</div>}</Td>
+              <Td right>{f.variants}</Td><Td right>{f.max_overlap == null ? '' : `${Math.round(f.max_overlap * 100)}%`}</Td><Td right>{int(v.trades || 0)}</Td>
+              <Td right>{bps(v.gross)}</Td><Td right>{bps(v.net)}</Td><Td right>{iv.low != null ? `${iv.low.toFixed(1)} to ${iv.high.toFixed(1)}` : 'n/a'}</Td>
+              <Td right>{f.lead.q == null ? '' : f.lead.q.toFixed(2)}</Td><Td>{f.lead.edge?.label}</Td>
+              <Td><Button onClick={() => onOpen(f.lead_id)}>Report</Button></Td>
             </tr>
-          ))}
-        </Table>
-      )}
+          )
+        })}
+      </Table>
     </Card>
   )
 }
@@ -175,6 +206,15 @@ export function Failures({ job, onOpen }) {
           <Stat label="Killed by costs" value={int(s.profitable_before_costs_only)} sub={`${s.real_before_costs_only} significant before costs`} />
         </div>
       </Card>
+      {s.prior_runs?.length > 0 && (
+        <Card title="This data was searched before" note="Every re-search counts as more attempts. An idea already judged on the holdout cannot pass on it again; it needs new data.">
+          <ul className="space-y-1 text-sm text-slate-300">{s.prior_runs.map((p) => <li key={p.job}>Job {p.job}: {Object.entries(p.changed).map(([k, v]) => `${k} ${JSON.stringify(v[0])} → ${JSON.stringify(v[1])}`).join('; ') || 'same settings'}</li>)}</ul>
+        </Card>
+      )}
+      <div className="grid gap-6 lg:grid-cols-2">
+        {s.by_edge && <Counts title="Gross and net, judged separately" note="Is there an underlying edge at all, and if so, does it survive costs? Judged on fresh data." rows={Object.entries(s.by_edge)} />}
+        {s.inconclusive && Object.keys(s.inconclusive).length > 0 && <Counts title="Why the inconclusive ones are inconclusive" note="The most basic reason for each; open a report for all of them." rows={Object.entries(s.inconclusive)} />}
+      </div>
       {s.coverage && <Coverage rows={s.coverage} />}
       {s.cost_breakdown && <Costs symbol={symbol} b={s.cost_breakdown} />}
       {s.families?.length > 0 && <Families fams={s.families} onOpen={onOpen} />}

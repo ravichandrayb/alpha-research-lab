@@ -158,7 +158,7 @@ def blueprint(sessions=None, launch=None) -> Blueprint:
     def brief(h):
         d = _row(h, "id", "job_id", "symbol", "engine", "title", "status", "failed_gate", "score", "discovery")
         v = h.evidence.get("validation", {})
-        d["validation"] = {k: v.get(k) for k in ("trades", "net", "t", "p", "win_rate", "interval")}
+        d["validation"] = {k: v.get(k) for k in ("trades", "gross", "gross_t", "net", "t", "p", "win_rate", "interval", "gross_interval")}
         d["passed"] = sum(g["passed"] is True for g in h.evidence["gates"])
         d["gates"] = [{"key": g["key"], "passed": g["passed"]} for g in h.evidence["gates"]]
         return d
@@ -225,7 +225,7 @@ def blueprint(sessions=None, launch=None) -> Blueprint:
         if sym not in SYMBOLS:
             abort(400, "Unknown symbol")
         with S() as s:
-            r = report(s, sym)
+            r = report(s, sym, hypothesis_id=request.args.get("hypothesis", type=int))
             if "breakdown" in r:
                 r["breakdown"] = {k: _plain(v) for k, v in r["breakdown"].items()}
             return jsonify(r)

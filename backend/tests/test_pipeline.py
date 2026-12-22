@@ -50,13 +50,18 @@ def test_pure_noise_yields_nothing(tmp_path, seed):
 def test_holdout_looks_are_remembered_across_runs(found):
     S, i, _ = found
     with S() as s:
-        before = len(s.scalars(select(HoldoutLook)).all())
-    assert before >= 1
-    j, _ = job(S)
+        old = {x.signature for x in s.scalars(select(HoldoutLook))}
+    assert old
+    j, again = job(S)
+    # The same effect found again on the same data cannot be confirmed by the holdout it was already judged on.
+    assert again["funnel"][-1]["count"] == 0 and again["failed_at"].get("holdout", 0) >= 1
+    assert again["prior_runs"] and again["prior_runs"][0]["job"] == i
     with S() as s:
-        assert len(s.scalars(select(HoldoutLook)).all()) == before        # same hypotheses, no new looks
+        looks = s.scalars(select(HoldoutLook)).all()
+        new = [x for x in looks if x.job_id == j]
+        assert all(x.signature not in old for x in new)                  # only ideas never judged on it before
         limits = [h.evidence["gates"][-1]["limit"] for h in s.scalars(select(Hypothesis).where(Hypothesis.job_id == j)) if h.evidence["gates"][-1]["limit"]]
-        assert all(x == pytest.approx(.1 / before) for x in limits)
+        assert all(x == pytest.approx(.1 / len({l.signature for l in looks})) for x in limits)   # the bar rises with every look
         live = s.scalars(select(Strategy).where(Strategy.status == "approved")).all()
         assert len({x.signature for x in live}) == len(live)              # older versions retired
 

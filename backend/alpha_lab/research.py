@@ -16,6 +16,7 @@ from .data.store import DataError, load_dataset, load_snapshots
 from .db import HoldoutLook, Hypothesis, Job, Pattern, Strategy, now_ist
 from .discovery import engines
 from .discovery.scorer import coverage, score_all, shortlist
+from .execution import CostModel
 from .features.engine import WARMUP_SESSIONS, _base, audit_lookahead, compute, module_of
 from .strategy import spreads
 from .strategy.rules import forward_returns, freeze, mask, signature, title
@@ -97,12 +98,14 @@ class Runner:
         self.report("Checking every characteristic for look-ahead", .10)
         audit = audit_lookahead(ds, feats, seed=cfg.seed)
         feats = feats.drop(columns=list(audit["leaking"]))
-        cost = cost_series(ds.fut, cfg, today)
+        with self.S() as s:
+            model = CostModel.from_db(s, cfg.symbol, cfg, today, feats)
+        cost = {h: model.round_trip(ds.fut, feats, h)[0] for h in cfg.horizons}
         split = main_split(feats.index, cfg.discovery_frac, cfg.validation_frac, cfg.embargo_sessions, WARMUP_SESSIONS)
 
         # From here until the evaluator, nothing outside the discovery period is visible.
         d = rows(feats.index, split.discovery)
-        disc, dcost = feats[d], cost[d]
+        disc, dcost = feats[d], {h: c[d] for h, c in cost.items()}
         disc = disc.loc[:, disc.notna().mean() > .2]
         fwd = {h: forward_returns(ds.fut, h)[d] for h in cfg.horizons}
         r = _base(ds.fut)["r"].to_numpy()[d]
@@ -125,22 +128,23 @@ class Runner:
         if scores.empty:
             raise DataError("No condition occurred often enough to test.")
         chosen = shortlist(scores, proposals, disc, cfg, set(range(len(questions))))
-        cover = coverage(scores, chosen, disc, fwd, float(np.mean(dcost)))
+        cover = coverage(scores, chosen, disc, fwd, dcost)
 
-        ev = Evaluator(ds.fut, feats, cost, split, cfg, audit)
+        ev = Evaluator(ds.fut, feats, model, split, cfg, audit)
         specs, results, meta = [], [], []
         for k, row in enumerate(chosen.itertuples()):
             if k % 5 == 0:
                 self.report(f"Validating candidate {k + 1} of {len(chosen)}", .70 + .2 * k / len(chosen))
             spec = {"terms": proposals[row.proposal][1], "direction": int(row.direction), "horizon": int(row.horizon)}
             info = {"trials": len(scores), "q": float(row.q_excess), "p": float(row.p_excess), "t": float(row.t_excess), "t_gross": float(row.t_gross), "t_net": float(row.t_net), "rows": int(row.rows),
-                    "days": int(row.days), "gross": float(row.gross_bps), "net": float(row.gross_bps - np.nanmean(dcost))}
+                    "days": int(row.days), "gross": float(row.gross_bps), "net": float(row.gross_bps - np.nanmean(dcost[int(row.horizon)]))}
             specs.append(spec)
             meta.append((row.engine, info))
             results.append(ev.examine(spec, info))
 
         self.report("Opening the holdout for survivors", .92)
-        ev.finish(specs, results, lambda ids: self._open_holdout([signature(cfg.symbol, specs[i]) for i in ids], split))
+        sigs = [signature(cfg.symbol, s_) for s_ in specs]
+        ev.finish(specs, results, lambda ids: self._open_holdout([sigs[i] for i in ids], split), self._seen(split), sigs)
 
         self.report("Saving evidence", .95)
         accepted = self._save(ds, specs, meta, results, today)
@@ -159,11 +163,14 @@ class Runner:
         span = lambda a: [str(a[0])[:10], str(a[-1])[:10], len(a)]
         return {"funnel": funnel, "failed_at": by_gate, "synthetic": ds.synthetic, "sessions": n, "features": int(feats.shape[1]),
                 "dropped_for_lookahead": sorted(audit["leaking"]), "audit_moments": audit["moments_checked"],
-                "engines": {k: int(v) for k, v in scores.engine.value_counts().items()}, "coverage": cover,
+                "engines": {k: int(v) for k, v in scores.engine.value_counts().items()}, "coverage": cover, "prior_runs": self._prior_runs(split),
                 "families": {"count": len(fams), "candidates": len(specs), "largest": max((f["size"] for f in fams), default=0)},
-                "modules": sorted({module_of(f) for f in feats}), "cost_bps": float(np.mean(cost)),
-                "cost_breakdown": {k: v for k, v in costs.futures_breakdown(float(np.median(ds.fut.close)), cfg.symbol, today if cfg.cost_mode == "current"
-                                   else ds.fut.index[-1].date(), cfg.lots, cfg.slippage_bps).items()},
+                "modules": sorted({module_of(f) for f in feats}), "cost_bps": float(np.mean([np.nanmean(c) for c in cost.values()])), "execution": model.describe(),
+                "cost_by_horizon": {int(h) * 5: float(np.nanmean(c)) for h, c in cost.items()},
+                "cost_breakdown": {**costs.futures_breakdown(float(np.median(ds.fut.close)), cfg.symbol, today if cfg.cost_mode == "current"
+                                   else ds.fut.index[-1].date(), cfg.lots, cfg.slippage_bps),
+                                   **({"slippage": float(np.mean([np.nanmean(model.round_trip(ds.fut, feats, h)[1]) for h in cfg.horizons]))} if model.measured else {}),
+                                   "spread_source": "measured" if model.measured else "assumed"},
                 "periods": {"discovery": span(split.discovery), "validation": span(split.validation), "holdout": span(split.holdout)}}
 
     def _answer(self, question, disc, fwd, cost):
@@ -174,7 +181,7 @@ class Runner:
         cuts = {"All market conditions": np.ones(len(disc), bool), "Volatile markets": (lvl > lvl.quantile(2 / 3)).to_numpy(),
                 "Calm markets": (lvl < lvl.quantile(1 / 3)).to_numpy(), "Morning (before 12:00)": disc.index.hour < 12,
                 "Afternoon": disc.index.hour >= 12}
-        out, day, c = [], disc.index.normalize().to_numpy(), float(np.mean(cost))
+        out, day, c = [], disc.index.normalize().to_numpy(), float(np.mean([np.nanmean(x) for x in cost.values()]))
         for name, m in cuts.items():
             for h in self.cfg.horizons:
                 ok = base & m & ~np.isnan(fwd[h])
@@ -184,6 +191,29 @@ class Runner:
                     ("Rises" if mean > 0 else "Falls") + (", more than costs" if abs(mean) > c else ", but less than costs")
                 out.append({"condition": name, "minutes": h * 5, "cases": int(ok.sum()), "days": k, "mean_bps": mean, "t": t, "verdict": verdict})
         self.pattern("question", question["name"], f"Average move afterwards, discovery period only. A round trip costs about {c:.1f} bps.", {"answers": out})
+
+    def _seen(self, split) -> list[dict]:
+        """Hypotheses from earlier jobs that were shown a holdout overlapping this one."""
+        a, b = (pd.Timestamp(x).to_pydatetime() for x in (split.holdout[0], split.holdout[-1]))
+        L, H = HoldoutLook, Hypothesis
+        with self.S() as s:
+            rows = s.execute(select(L.signature, L.job_id, H.id, H.spec).join(H, (H.signature == L.signature) & (H.job_id == L.job_id))
+                             .where(L.symbol == self.cfg.symbol, L.start <= b, L.end >= a, L.job_id != self.id)).all()
+        return [{"signature": r[0], "job_id": r[1], "hypothesis_id": r[2], "spec": r[3]} for r in rows]
+
+    def _prior_runs(self, split) -> list[dict]:
+        """Earlier jobs that searched overlapping data, and which settings have changed since."""
+        mine = {k: v for k, v in self.cfg.to_dict().items() if k != "symbol"}
+        out = []
+        with self.S() as s:
+            for j in s.scalars(select(Job).where(Job.symbol == self.cfg.symbol, Job.status == "done", Job.id != self.id).order_by(Job.id)):
+                per = (j.summary or {}).get("periods") or {}
+                if not per.get("discovery") or str(per["discovery"][0]) > str(split.holdout[-1])[:10]:
+                    continue
+                theirs = {k: v for k, v in (j.config or {}).items() if k not in ("start", "end")}
+                changed = {k: [theirs.get(k), mine.get(k)] for k in sorted(set(mine) | set(theirs)) if theirs.get(k) != mine.get(k) and k in theirs}
+                out.append({"job": j.id, "created": j.created_at.isoformat() if j.created_at else None, "changed": changed})
+        return out
 
     def _open_holdout(self, sigs: list[str], split) -> int:
         """Record each look, then return how many distinct hypotheses have ever seen this holdout."""
@@ -218,7 +248,8 @@ class Runner:
                     snaps = load_snapshots(s, cfg.symbol, _ts(self.start), _ts(self.end, True))
                 oos = r["oos"]
                 rep = spreads.replay(oos.ts, spec["direction"], spec["horizon"], ds.fut, snaps, cfg.symbol, today, cfg.lots) if len(snaps) else {}
-                rule = {**r["rule"], "costs": {"slippage_bps": cfg.slippage_bps, "lots": cfg.lots, "mode": cfg.cost_mode}}
+                rule = {**r["rule"], "costs": {"slippage_bps": cfg.slippage_bps, "lots": cfg.lots, "mode": cfg.cost_mode,
+                                               "spread_source": cfg.spread_source, "impact_bps": cfg.impact_bps}}
                 last = s.scalar(select(func.max(Strategy.version)).where(Strategy.signature == sig)) or 0
                 # A re-discovered rule replaces its older version, unless that one is already being paper traded.
                 s.execute(update(Strategy).where(Strategy.signature == sig, Strategy.status == "approved").values(status="retired"))

@@ -136,7 +136,9 @@ def test_a_long_that_only_rides_the_drift_is_named_as_drift():
     d = failure.diagnose(evidence(4.0, -4.0, 3.5), {}, 8.0, 150)
     assert d["drift"]["mostly_drift"] and d["cause"] == "drift"
     d = failure.diagnose(evidence(4.0, -4.0, .5), {}, 8.0, 150)
-    assert not d["drift"]["mostly_drift"] and d["cause"] == "costs"
+    assert not d["drift"]["mostly_drift"] and d["cause"] == "no_edge"        # +4 on a standard error of 8 is no edge
+    d = failure.diagnose(evidence(12.0, 4.0, .5, t=1.0), {}, 8.0, 150)
+    assert d["edge"]["key"] == "uneconomic" and d["cause"] == "costs"
 
 
 def test_variants_are_reported_as_such():
