@@ -137,3 +137,23 @@ def test_live_loop_runs_one_cycle_without_touching_orders(sessions, monkeypatch,
     with sessions() as s:
         assert len(load_bars(s, "NIFTY")) == 3 and len(load_bars(s, "BANKNIFTY")) == 3
     assert "failed" not in capsys.readouterr().err
+
+
+def test_kite_login_saves_the_token_without_printing_it(tmp_path, monkeypatch, capsys):
+    import sys, types
+    from alpha_lab.data import kite
+    class FakeConnect:
+        def __init__(self, api_key): pass
+        def login_url(self): return "https://kite.zerodha.com/connect/login?v=3&api_key=k"
+        def generate_session(self, token, api_secret):
+            assert token == "abc" and api_secret == "s"
+            return {"access_token": "SECRET-TOKEN"}
+    monkeypatch.setitem(sys.modules, "kiteconnect", types.SimpleNamespace(KiteConnect=FakeConnect))
+    monkeypatch.setitem(sys.modules, "webbrowser", types.SimpleNamespace(open=lambda u: None))
+    monkeypatch.setenv("KITE_API_KEY", "k"), monkeypatch.setenv("KITE_API_SECRET", "s")
+    monkeypatch.setattr("builtins.input", lambda _: "https://127.0.0.1/?action=login&status=success&request_token=abc")
+    env = tmp_path / ".env"
+    env.write_text("KITE_API_KEY=k\n")
+    kite.login(env)
+    assert "KITE_ACCESS_TOKEN='SECRET-TOKEN'" in env.read_text() and "SECRET-TOKEN" not in capsys.readouterr().out
+    assert oct(env.stat().st_mode)[-3:] == "600"
