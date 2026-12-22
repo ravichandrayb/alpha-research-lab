@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -130,3 +130,18 @@ def test_prime_plan_is_faster_but_still_under_its_limit(monkeypatch):
     monkeypatch.setenv("FYERS_PLAN", "gold")
     with pytest.raises(F.DataError):
         F.Throttle()
+
+
+def test_expiry_lookup_never_asks_about_the_future_or_a_full_year(sessions):
+    fake = FakeFyers()
+    backfill(sessions, fake).expiries("NIFTY", date(2024, 12, 22), date.today() + timedelta(days=40))
+    asks = [c[1] for c in fake.calls if c[0] == "expiry_dates"]
+    assert len(asks) == 3
+    for d in asks:
+        a, b = date.fromisoformat(d["range_from"]), date.fromisoformat(d["range_to"])
+        assert b < date.today() and (b - a).days <= 300
+
+
+def test_a_refusal_says_what_was_sent():
+    with pytest.raises(F.DataError, match="range_from"):
+        F._check({"s": "error", "code": -50, "message": "Invalid input"}, "x", {"range_from": "2024-12-22"})

@@ -77,7 +77,7 @@ class Throttle:
         self.times.append(self.clock())
 
 
-def _check(resp: dict, what: str) -> dict:
+def _check(resp: dict, what: str, sent: dict | None = None) -> dict:
     if not isinstance(resp, dict):
         raise DataError(f"FYERS returned an unexpected reply for {what}.")
     if resp.get("s") in ("ok", "no_data"):
@@ -87,7 +87,8 @@ def _check(resp: dict, what: str) -> dict:
         raise QuotaReached(f"FYERS rate limit reached ({msg}).")
     if resp.get("code") in (-15, -16, -17, -8) or "token" in msg.lower():
         raise DataError("The FYERS access token was refused. Tokens expire daily: run `fyers-login` again.")
-    raise DataError(f"FYERS refused {what}: {msg}")
+    detail = f" Request sent: {sent}" if sent else ""
+    raise DataError(f"FYERS refused {what}: {msg}.{detail}")
 
 
 def candles(resp: dict) -> pd.DataFrame:
@@ -111,7 +112,8 @@ class Backfill:
     def _call(self, method, what, **data):
         self.throttle.wait()
         self.calls += 1
-        return _check(getattr(self.fy, method)({"date_format": "1", **data} if "range_from" in data else data), what)
+        sent = {"date_format": "1", **data} if "range_from" in data else data
+        return _check(getattr(self.fy, method)(sent), what, sent)
 
     # ---- spot index
     def spot(self, symbol: str, start: date, end: date) -> int:
@@ -128,10 +130,12 @@ class Backfill:
         return n
 
     def expiries(self, symbol: str, start: date, end: date) -> dict:
+        """Expiry dates of contracts that have already expired. FYERS rejects a range that ends
+        in the future or spans a full year, so ranges stop at yesterday and run 300 days at most."""
         out = {"futures": set(), "options": set()}
-        a = start
+        a, end = start, min(end, date.today() - timedelta(days=1))
         while a <= end:
-            b = min(a + timedelta(days=365), end)
+            b = min(a + timedelta(days=300), end)
             r = self._call("expiry_dates", f"{symbol} expiry dates", symbol=UNDERLYING[symbol], range_from=a.isoformat(), range_to=b.isoformat())
             d = (r.get("data") or {}).get("expiry_dates") or {}
             for k in out:
@@ -215,7 +219,7 @@ class Backfill:
     def run(self, symbol: str, start: date, end: date, with_options=False, strikes=10) -> dict:
         self.log(f"{symbol}: index bars")
         spot = self.spot(symbol, start, end)
-        exps = self.expiries(symbol, start, end + timedelta(days=100))
+        exps = self.expiries(symbol, start, end + timedelta(days=40))
         past = [e for e in exps["futures"] if e < date.today()]
         self.log(f"{symbol}: {len(past)} expired futures contracts")
         fut = self.futures(symbol, start, end, past)

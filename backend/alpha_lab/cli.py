@@ -196,6 +196,8 @@ def main(argv=None):
                 print(sym, json.dumps(bf.run(sym, start, end, a.options, a.strikes)))
             except QuotaReached as e:
                 sys.exit(f"{e}\nEverything fetched so far is saved. Run the same command tomorrow to carry on from here.")
+            except ValueError as e:
+                print(f"{sym}: stopped. {e}", file=sys.stderr)
     elif a.cmd == "live":
         live_loop(S, a.symbols, a.once)
     elif a.cmd == "discover":
