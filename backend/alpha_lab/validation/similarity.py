@@ -59,17 +59,21 @@ def families(specs: list[dict], trades: list, leads_by: list[float]) -> dict:
     for t in trades:
         s = pd.Series(t.gross, index=pd.DatetimeIndex(t.ts).normalize()).groupby(level=0).sum() if len(t.ts) else pd.Series(dtype=float)
         daily.append(s)
-    days = sorted(set().union(*[set(s.index) for s in daily])) if daily else []
-    mat = np.array([s.reindex(days, fill_value=0.0).to_numpy() for s in daily]) if days else np.zeros((n, 0))
-    with np.errstate(invalid="ignore", divide="ignore"):
-        corr = np.nan_to_num(np.corrcoef(mat)) if n > 1 and mat.shape[1] > 2 else np.eye(n)
     sets = [set(t.ts.tolist()) for t in trades]
+
+    def daily_corr(i, j):
+        """Correlation of daily results over days on which at least one of the two traded. Counting
+        days on which neither traded as matching zeros would make unrelated candidates look alike."""
+        both = pd.concat([daily[i], daily[j]], axis=1, sort=True).fillna(0.0)
+        if len(both) < 3 or (both.std() == 0).any():
+            return 0.0
+        return float(np.corrcoef(both.iloc[:, 0], both.iloc[:, 1])[0, 1])
 
     def link(i, j):
         cond = condition_similarity(specs[i], specs[j])
         small = min(len(sets[i]), len(sets[j]))
         overlap = len(sets[i] & sets[j]) / small if small else 0.0
-        c = float(corr[i, j])
+        c = daily_corr(i, j)
         ok = specs[i]["direction"] == specs[j]["direction"] and (cond >= LINK_CONDITIONS or overlap >= LINK_OVERLAP or c >= LINK_CORR)
         return ok, {"a": i, "b": j, "conditions": cond, "overlap": overlap, "correlation": c}
 

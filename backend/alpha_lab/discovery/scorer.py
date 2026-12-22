@@ -71,7 +71,8 @@ def shortlist(scores: pd.DataFrame, proposals, feats, cfg, keep: set[int]) -> pd
     then are the rest filled from the overall ranking. Candidates that lose after costs even on
     the data they were found in are never sent on.
     """
-    picked, masks = [], []
+    from ..validation.similarity import LINK_CONDITIONS, condition_similarity
+    picked, masks, specs = [], [], []
 
     def take(row):
         if row.proposal in keep or row.Index in picked:
@@ -82,8 +83,16 @@ def shortlist(scores: pd.DataFrame, proposals, feats, cfg, keep: set[int]) -> pd
             m &= term_mask(t, feats)
         if any(d == row.direction and (m & o).sum() > cfg.max_overlap * min(m.sum(), o.sum()) for o, d in masks):
             return False
+        # Family-level diversity: at most `family_cap` candidates that resemble one another (same
+        # direction, mostly the same conditions or bars), so the places go to different ideas.
+        spec = {"terms": proposals[row.proposal][1], "direction": row.direction}
+        alike = sum(1 for (o, d), s in zip(masks, specs) if d == row.direction and (
+            condition_similarity(spec, s) >= LINK_CONDITIONS or (m & o).sum() > .5 * max(min(m.sum(), o.sum()), 1)))
+        if alike >= cfg.family_cap:
+            return False
         picked.append(row.Index)
         masks.append((m, row.direction))
+        specs.append(spec)
         return True
 
     ranked = scores[scores.t_net > 0].sort_values("t_net", ascending=False)

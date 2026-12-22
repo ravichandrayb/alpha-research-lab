@@ -230,6 +230,8 @@ def main(argv=None):
     co = sub.add_parser("costs", help="what a round trip costs, item by item")
     co.add_argument("--symbol", default="BANKNIFTY", choices=SYMBOLS)
     co.add_argument("--hypothesis", type=int, help="also show the spread at this hypothesis's trade times")
+    dg = sub.add_parser("diagnose", help="investigate why a job's candidates failed (never opens the holdout)")
+    dg.add_argument("--job", type=int, help="job number (default: the latest finished job)")
     fa = sub.add_parser("failures", help="why a job's hypotheses failed")
     fa.add_argument("--job", type=int, help="job number (default: the latest finished job)")
     fa.add_argument("--all", action="store_true", help="list every candidate, not only the summary")
@@ -345,6 +347,19 @@ def main(argv=None):
         from .cost_report import format_report, report
         with S() as s:
             print(format_report(report(s, a.symbol, hypothesis_id=a.hypothesis)))
+    elif a.cmd == "diagnose":
+        from sqlalchemy import func
+        from .diagnosis import format_report, run
+        with S() as s:
+            jid = a.job or s.scalar(select(func.max(Job.id)).where(Job.status == "done"))
+            if not jid:
+                sys.exit("No finished job found.")
+            print(f"Diagnosing job {jid}. Rebuilding its trades takes a minute or two.")
+            d = run(s, jid)
+            job = s.get(Job, jid)
+            job.summary = {**(job.summary or {}), "diagnosis": d}
+            s.commit()
+        print(format_report(d))
     elif a.cmd == "failures":
         print_failures(S, a.job, a.all)
     elif a.cmd == "purge-synthetic":
