@@ -405,3 +405,59 @@ def test_changed_settings_make_a_new_registration_with_the_reason_kept(S):
         b = prereg.register(s, "BANKNIFTY", "angle_momentum", {"angle": 45.0}, note="the angle the strategy was meant to use")
         assert a.id != b.id and b.params["angle"] == 45.0 and b.params["swing"] == a.params["swing"]
         assert '"angle": 45.0' in b.reason and "meant to use" in b.reason and "changed settings" not in a.reason
+
+
+def _option_bars_from(m, expiry="2026-12-29", step=50, width=6):
+    """Simple option prices from a 1-minute path: intrinsic value plus a time value that fades through the day."""
+    rows = []
+    for d, g in m.groupby(m.index.normalize()):
+        k0 = round(g.close.iloc[0] / step) * step
+        frac = np.linspace(1, .6, len(g))
+        for k in k0 + step * np.arange(-width, width + 1):
+            for right in ("CE", "PE"):
+                val = lambda x: np.maximum(x - k, 0) if right == "CE" else np.maximum(k - x, 0)
+                tv = 60 * frac * np.exp(-((g.close.to_numpy() - k) / 300) ** 2)
+                o, c = val(g.open.to_numpy()) + tv, val(g.close.to_numpy()) + tv
+                hi = np.maximum(val(g.high.to_numpy()), val(g.low.to_numpy())) + tv
+                lo = np.minimum(val(g.high.to_numpy()), val(g.low.to_numpy())) + tv
+                rows.append(pd.DataFrame({"ts": g.index, "expiry": pd.Timestamp(expiry).date(), "strike": float(k), "right": right,
+                                          "open": o, "high": np.maximum.reduce([hi, o, c]), "low": np.minimum.reduce([lo, o, c]), "close": c}))
+    return pd.concat(rows, ignore_index=True)
+
+
+def test_angle_option_exits_at_the_target_or_stop_one_trade_at_a_time():
+    m = _minute_walk(days=40, seed=9, trend=2.5e-4)
+    D = prereg.Data("NIFTY", pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), 0.0, 1.0, m, "FUT1", _option_bars_from(m))
+    p = prereg.CATALOG["angle_option"].params
+    t = prereg.angle_option(D, {**p, "angle": 30.0})
+    assert len(t) > 5 and set(t.why) <= {"target", "stop", "session end"}
+    tq = t[t.why == "target"]
+    sq = t[t.why == "stop"]
+    assert (abs(tq.premium_out - tq.premium_in - 20) < 1e-6).all() or (tq.premium_out - tq.premium_in >= 20).all()
+    assert (sq.premium_out - sq.premium_in <= -20 + 1e-6).all()
+    assert (t.right == np.where(t.position == 1, "CE", "PE")).all()
+    assert (pd.DatetimeIndex(t.entry_ts)[1:] > pd.DatetimeIndex(t.exit_ts)[:-1]).all()
+    assert (t.brokerage_rs == 40).all() and (t.cost > 0).all() and (t.net < t.gross).all()
+    assert (pd.DatetimeIndex(t.exit_ts).time < pd.Timestamp("15:15").time()).all()
+
+
+def test_gfdl_minute_option_bars_import_nearest_expiry_near_the_money(tmp_path):
+    import zipfile
+    from alpha_lab.data.importer import import_option_bars
+    from alpha_lab.data.store import load_option_bars
+    m = _minute_walk(days=1, seed=4)
+    ob = pd.concat([_option_bars_from(m, "2026-03-03"), _option_bars_from(m, "2026-03-10")])
+    ob = ob[ob.strike.isin(ob.strike.unique()[::1])]
+    t = ob.ts + pd.Timedelta(seconds=59)
+    tick = "NIFTY" + pd.to_datetime(ob.expiry).dt.strftime("%d%b%y").str.upper() + ob.strike.astype(int).astype(str) + ob.right + ".NFO"
+    g = pd.DataFrame({"Ticker": tick, "Date": t.dt.strftime("%d/%m/%Y"), "Time": t.dt.strftime("%H:%M:%S"), "Open": ob.open.round(2),
+                      "High": ob.high.round(2), "Low": ob.low.round(2), "Close": ob.close.round(2), "Volume": 10, "Open Interest": 5})
+    with zipfile.ZipFile(tmp_path / "GFDLNFO_OPTIONS_02032026.zip", "w") as z:
+        z.writestr("GFDLNFO_OPTIONS_02032026.csv", g.to_csv(index=False))
+    S2 = make_session(f"sqlite:///{tmp_path}/ob.db")
+    with S2() as s:
+        import_option_bars(s, tmp_path, "NIFTY", width=.01, log=lambda *_: None)
+        got = load_option_bars(s, "NIFTY")
+    assert set(got.expiry.astype(str)) == {"2026-03-03"}                          # nearest expiry only
+    assert (got.ts.dt.second == 0).all() and got.ts.min().time() == pd.Timestamp("09:15").time()
+    assert got.strike.nunique() < ob.strike.nunique()                              # only near the money
