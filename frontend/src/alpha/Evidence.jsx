@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import { X } from 'lucide-react'
 import { useData } from './api'
 import { Equity, NetBars } from './charts'
+import { Diagnosis } from './Failures'
 import { Badge, Button, Load, Stat, Table, Td, bps, day, int, num, pct } from './ui'
 
 const Section = ({ title, children }) => <div className="mt-8"><h4 className="mb-3 font-semibold text-white">{title}</h4>{children}</div>
@@ -42,6 +43,7 @@ export default function Evidence({ id, onClose }) {
               </div>
               <p className="mt-2 text-sm text-slate-400">Walk-forward validation, after costs.</p>
 
+              {h.diagnosis?.failed && <Section title="Failure analysis"><Diagnosis d={h.diagnosis} /></Section>}
               <Section title="Gates">
                 <ol className="divide-y divide-slate-700">
                   {e.gates.map((g) => (

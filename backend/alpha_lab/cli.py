@@ -95,6 +95,44 @@ def live_loop(S, symbols, once=False):
         time.sleep(3)
 
 
+def print_failures(S, job_id=None, every=False):
+    from sqlalchemy import func, select
+    from .db import Hypothesis
+    from .validation.failure import job_report
+    with S() as s:
+        job_id = job_id or s.scalar(select(func.max(Job.id)).where(Job.status == "done"))
+        job = s.get(Job, job_id) if job_id else None
+        if job is None:
+            sys.exit("No finished job found.")
+        hs = [{"id": h.id, "title": h.title, "engine": h.engine, "status": h.status, "failed_gate": h.failed_gate,
+               "evidence": h.evidence, "discovery": h.discovery}
+              for h in s.scalars(select(Hypothesis).where(Hypothesis.job_id == job_id).order_by(Hypothesis.id))]
+    r = job_report(hs, job.config, (job.summary or {}).get("cost_bps"))
+    m = r["summary"]
+    print(f"Job {job_id}, {job.symbol}\n{m['headline']}\n")
+    print("Main cause")
+    for k, n in m["by_cause"].items():
+        print(f"  {k:<40}{n:>4}")
+    print("\nHow sure")
+    for k, n in m["by_verdict"].items():
+        print(f"  {k:<40}{n:>4}")
+    print("\nFlags (a candidate can have several)")
+    for label, key in (("Fewer trades than the minimum", "too_few_trades"), ("Unstable from period to period", "unstable"),
+                       ("Before-cost profit from one regime", "regime_concentrated"), ("Profitable before costs only", "profitable_before_costs_only"),
+                       ("  ...and significant before costs", "real_before_costs_only")):
+        print(f"  {label:<40}{m[key]:>4}")
+    if every:
+        f = lambda x, d=1: "n/a" if x is None else f"{x:+.{d}f}"
+        print()
+        for d in r["items"]:
+            if not d["failed"]:
+                continue
+            c, s_ = d["costs"], d["sample"]
+            print(f"#{d['id']} {d['title']}\n   {d['cause_label']} (failed: {d['failed_gate_name']}). {d['verdict']['label']}. "
+                  f"Before costs {f(c['gross'])} bps, after {f(c['net'])}; {s_['trades']} trades"
+                  + (f", would need about {s_['trades_needed']:,}" if s_["trades_needed"] and s_["trades_needed"] > s_["trades"] else "") + ".")
+
+
 def _try(what, fn):
     try:
         fn()
@@ -137,6 +175,9 @@ def main(argv=None):
     m = sub.add_parser("demo", help="simulated market, discovery and paper replay")
     m.add_argument("--edge", type=float, default=35.0, help="planted effect in bps; 0 for pure noise")
     m.add_argument("--seed", type=int, default=1)
+    fa = sub.add_parser("failures", help="why a job's hypotheses failed")
+    fa.add_argument("--job", type=int, help="job number (default: the latest finished job)")
+    fa.add_argument("--all", action="store_true", help="list every candidate, not only the summary")
     sub.add_parser("purge-synthetic", help="delete all simulated data and strategies found in it")
     w = sub.add_parser("serve", help="start the API")
     w.add_argument("--port", type=int, default=5002), w.add_argument("--host", default="127.0.0.1")
@@ -222,6 +263,8 @@ def main(argv=None):
             d = replay(S, i, cut[0], cut[-1], demo=True)
             print(f"  Replayed strategy {i} on the 60 sessions after discovery: {d.get('trades', 0)} trades, "
                   f"{d.get('live') or 0:+.1f} bps each (validated {d.get('expected') or 0:+.1f}), {d.get('status', 'no trades')}")
+    elif a.cmd == "failures":
+        print_failures(S, a.job, a.all)
     elif a.cmd == "purge-synthetic":
         from sqlalchemy import delete, select
         from .data.store import delete_synthetic

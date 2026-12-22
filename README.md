@@ -136,6 +136,25 @@ Tested on simulated markets of 600 sessions, with no hint from `questions.yaml`:
 
 So it is built to miss a modest real edge sooner than report a false one. **It has not been run on real market data, and nothing here shows that a tradable edge exists.** Expect most runs to accept nothing. This is research software, not investment advice.
 
+## Failure analysis
+
+Most runs accept nothing, so the useful question is why. For any finished job:
+
+```bash
+python -m alpha_lab.cli failures            # latest job; add --job 2 for another, --all to list every hypothesis
+```
+
+The **Failure analysis** tab shows the same, and each evidence report has a section on it. For each rejected hypothesis it gives:
+
+- the gate it failed first, and the most specific cause: likely luck, too few trades, real before costs but not after, unstable expectancy, no edge on fresh data, fragile to execution, one regime, one lucky month, or the final holdout;
+- whether the sample was too small, and how many trades the same average would need to become significant;
+- whether results swung between profit and loss across test periods;
+- whether the before-cost profit came mostly from one market regime;
+- the result before and after costs, and whether the before-cost move was itself significant;
+- whether the failure is conclusive (the 90% range of its after-cost result is below zero) or only inconclusive.
+
+It reads the evidence each job already stored, so it works on past jobs.
+
 ## Settings
 
 Defaults are in `backend/alpha_lab/config.py`. Override them for one run:
