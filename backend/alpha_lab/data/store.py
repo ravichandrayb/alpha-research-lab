@@ -58,7 +58,7 @@ def clean_bars(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "missing_or_nonpositive_price": price.isna().any(axis=1) | (price <= 0).any(axis=1),
         "high_low_inconsistent": (df.high < price.max(axis=1) - 1e-9) | (df.low > price.min(axis=1) + 1e-9),
         "outside_session": (df.ts.dt.time < time(9, 15)) | (df.ts.dt.time >= time(15, 30)),
-        "off_grid": (df.ts.dt.minute % BAR_MINUTES != 0) | (df.ts.dt.second != 0),
+        "off_grid": (df.ts.dt.minute % np.where(df.kind.astype(str).str.endswith("1"), 1, BAR_MINUTES) != 0) | (df.ts.dt.second != 0),
         "negative_volume_or_oi": (df.volume.fillna(0) < 0) | (df.oi.fillna(0) < 0),
     }
     bad = pd.Series(False, index=df.index)

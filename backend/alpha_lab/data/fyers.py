@@ -104,8 +104,9 @@ def candles(resp: dict) -> pd.DataFrame:
 
 
 class Backfill:
-    def __init__(self, fyers, sessions, log=print, throttle=None):
+    def __init__(self, fyers, sessions, log=print, throttle=None, minute: bool = False):
         self.fy, self.S, self.log = fyers, sessions, log
+        self.res, self.k_spot, self.k_fut = ("1", "SPT1", "FUT1") if minute else ("5", "SPOT", "FUT")
         self.throttle = throttle or Throttle()
         self.calls = 0
 
@@ -120,12 +121,12 @@ class Backfill:
         n, a = 0, start
         while a <= end:
             b = min(a + timedelta(days=MAX_DAYS), end)
-            r = self._call("history", f"{symbol} index history", symbol=UNDERLYING[symbol], resolution="5",
+            r = self._call("history", f"{symbol} index history", symbol=UNDERLYING[symbol], resolution=self.res,
                            range_from=a.isoformat(), range_to=b.isoformat())
             df = candles(r)
             if len(df):
                 with self.S() as s:
-                    n += save_bars(s, df.assign(symbol=symbol, kind="SPOT", expiry=None, oi=None, source="fyers"))["rows_out"]
+                    n += save_bars(s, df.assign(symbol=symbol, kind=self.k_spot, expiry=None, oi=None, source="fyers"))["rows_out"]
             a = b + timedelta(days=1)
         return n
 
@@ -158,18 +159,18 @@ class Backfill:
             if sym is None:
                 self.log(f"  {symbol} {e}: no futures contract listed")
                 continue
-            df = candles(self._call("fno_historical_data", sym, symbol=sym, resolution="5", range_from=a.isoformat(), range_to=b.isoformat(), include_oi="1"))
+            df = candles(self._call("fno_historical_data", sym, symbol=sym, resolution=self.res, range_from=a.isoformat(), range_to=b.isoformat(), include_oi="1"))
             df = df[df.ts.dt.date.between(a, b)] if len(df) else df
             if len(df):
                 with self.S() as s:
-                    n += save_bars(s, df.assign(symbol=symbol, kind="FUT", expiry=e, source="fyers"))["rows_out"]
+                    n += save_bars(s, df.assign(symbol=symbol, kind=self.k_fut, expiry=e, source="fyers"))["rows_out"]
             self.log(f"  {sym}: {len(df):,} bars, {a} to {b}")
         return n
 
     def _have_futures(self, symbol, e, a, b) -> bool:
         with self.S() as s:
             days = s.scalar(select(func.count(func.distinct(func.date(Bar.ts)))).where(
-                Bar.symbol == symbol, Bar.kind == "FUT", Bar.expiry == e, Bar.ts >= datetime.combine(a, datetime.min.time()),
+                Bar.symbol == symbol, Bar.kind == self.k_fut, Bar.expiry == e, Bar.ts >= datetime.combine(a, datetime.min.time()),
                 Bar.ts <= datetime.combine(b, datetime.max.time())))
         return bool(days) and days >= 0.8 * len(pd.bdate_range(a, b))
 

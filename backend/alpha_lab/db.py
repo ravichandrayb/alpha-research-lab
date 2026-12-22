@@ -24,7 +24,7 @@ def now_ist() -> datetime:
 class Bar(Base):
     __tablename__ = "bars"
     symbol = Column(String(20), primary_key=True)
-    kind = Column(String(4), primary_key=True)            # FUT or SPOT
+    kind = Column(String(4), primary_key=True)            # FUT or SPOT (5-minute); FUT1 or SPT1 (1-minute)
     ts = Column(DateTime, primary_key=True)
     expiry = Column(Date)                                  # contract the bar came from (FUT)
     open = Column(Float, nullable=False)

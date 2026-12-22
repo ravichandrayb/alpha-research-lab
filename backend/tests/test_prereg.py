@@ -342,3 +342,58 @@ def test_put_spread_splits_into_market_exposure_and_the_rest(S, monkeypatch):
         with S() as s:
             prereg.spread_benchmark(s, "BANKNIFTY", "premium_sell")
     assert d0.fn is prereg.put_spread
+
+
+def _minute_walk(days=60, seed=3, trend=0.0):
+    rng = np.random.default_rng(seed)
+    out = []
+    for d in pd.bdate_range("2026-03-02", periods=days):
+        idx = pd.date_range(d + pd.Timedelta(hours=9, minutes=15), periods=375, freq="1min")
+        drift = np.where((np.arange(375) // 40) % 2 == 0, trend, -trend)       # alternating legs
+        c = 23000 * np.exp(np.cumsum(rng.normal(drift, 3e-4, 375)))
+        o = np.r_[c[0], c[:-1]]
+        out.append(pd.DataFrame({"open": o, "high": np.maximum(o, c) * (1 + 1e-4), "low": np.minimum(o, c) * (1 - 1e-4), "close": c,
+                                 "volume": 100.0, "oi": np.nan, "expiry": pd.Timestamp("2026-12-29").date(), "source": "t"}, index=idx))
+    return pd.concat(out)
+
+
+def test_angle_rule_trades_one_position_without_look_ahead():
+    m = _minute_walk(trend=2.5e-4)
+    D = prereg.Data("NIFTY", pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), 0.0, 1.0, m, "FUT1")
+    p = prereg.CATALOG["angle_momentum"].params
+    t = prereg.angle_momentum(D, p)
+    assert len(t) > 10 and (t.cost > 0).all() and set(t.position) <= {1, -1}
+    assert (t.entry_ts.dt.time >= pd.Timestamp("09:33").time()).all()
+    assert (pd.DatetimeIndex(t.entry_ts)[1:] > pd.DatetimeIndex(t.exit_ts)[:-1]).all()        # one position at a time
+    assert (t.day == t.end).all()                                                            # flat by the session's end
+    assert (abs(t.angle) >= p["angle"]).all()
+    # Changing prices after a trade's entry cannot change that trade's decision.
+    cut = t.entry_ts.iloc[len(t) // 2]
+    m2 = m.copy()
+    m2.loc[m2.index > cut, ["open", "high", "low", "close"]] *= 0.97
+    t2 = prereg.angle_momentum(prereg.Data("NIFTY", pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), 0.0, 1.0, m2, "FUT1"), p)
+    before = lambda x: x[x.entry_ts <= cut][["entry_ts", "position", "angle"]].reset_index(drop=True)
+    pd.testing.assert_frame_equal(before(t), before(t2))
+    b = prereg.three_minute(m)
+    assert (b.index.minute % 3 == 0).all() and b.index.min().time() == pd.Timestamp("09:15").time()
+
+
+def test_angle_rule_finds_a_planted_trend_and_nothing_in_noise():
+    p = prereg.CATALOG["angle_momentum"].params
+    D = lambda m: prereg.Data("NIFTY", pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), 0.0, 1.0, m, "FUT1")
+    trend = prereg.angle_momentum(D(_minute_walk(days=120, seed=5, trend=2.5e-4)), p)
+    noise = prereg.angle_momentum(D(_minute_walk(days=120, seed=5, trend=0.0)), p)
+    assert trend.gross.mean() > 5 and trend.gross.mean() > noise.gross.mean()
+    assert abs(noise.gross.mean()) < 6
+
+
+def test_one_minute_bars_import_without_being_resampled(tmp_path):
+    from alpha_lab.data.importer import import_bars
+    from alpha_lab.data.store import load_bars
+    m = _minute_walk(days=2)
+    m.reset_index(names="timestamp")[["timestamp", "open", "high", "low", "close", "volume"]].to_csv(tmp_path / "n.csv", index=False)
+    S2 = make_session(f"sqlite:///{tmp_path}/o.db")
+    with S2() as s:
+        import_bars(s, tmp_path / "n.csv", "NIFTY", "SPT1", log=lambda *_: None)
+        got = load_bars(s, "NIFTY", "SPT1")
+        assert len(got) == 2 * 375 and load_bars(s, "NIFTY", "SPOT").empty
