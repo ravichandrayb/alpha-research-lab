@@ -192,3 +192,51 @@ def test_episodes_count_once_in_the_significance_test():
     g = prereg._gates(s, .01, cfg)
     assert g["episodes"][0] is False and "at least 4" in g["episodes"][1]
     assert s["worst_3"] is not None and s["drawdown"] <= 0
+
+
+def test_bhavcopy_both_formats_import_and_trade_at_the_close(tmp_path):
+    import zipfile
+    from alpha_lab.data.importer import import_bhavcopy
+    from alpha_lab.data.store import load_snapshots, save_bars, save_snapshots
+    bars, snaps = synthetic.simulate(symbols=("NIFTY", "BANKNIFTY"), sessions=160, seed=13)
+    snaps = snaps.assign(symbol="NIFTY")
+    close = snaps[snaps.ts == snaps.groupby(snaps.ts.dt.normalize()).ts.transform("max")]
+    days = sorted(close.ts.dt.normalize().unique())
+    S = make_session(f"sqlite:///{tmp_path}/b.db")
+    with S() as s:
+        save_bars(s, bars[bars.symbol == "NIFTY"])
+        save_snapshots(s, snaps[snaps.ts.dt.normalize() == days[0]].assign(source="kite"))     # a day with intraday quotes already
+    for i, d in enumerate(days):
+        g = close[close.ts.dt.normalize() == d]
+        g = pd.concat([g, g.head(4).assign(volume=0)])                                     # untraded rows must be dropped
+        exp = pd.to_datetime(g.expiry)
+        if i % 2:   # UDiFF
+            df = pd.DataFrame({"TradDt": d.strftime("%Y-%m-%d"), "FinInstrmTp": "IDO", "TckrSymb": "NIFTY", "XpryDt": exp.dt.strftime("%Y-%m-%d"),
+                               "StrkPric": g.strike, "OptnTp": g.right, "ClsPric": g.ltp, "OpnIntrst": g.oi, "TtlTradgVol": g.volume})
+            name = f"BhavCopy_NSE_FO_0_0_0_{d:%Y%m%d}_F_0000.csv"
+        else:       # old format, upper-case months
+            df = pd.DataFrame({"INSTRUMENT": "OPTIDX", "SYMBOL": "NIFTY", "EXPIRY_DT": exp.dt.strftime("%d-%b-%Y").str.upper(),
+                               "STRIKE_PR": g.strike, "OPTION_TYP": g.right, "CLOSE": g.ltp, "OPEN_INT": g.oi, "CONTRACTS": g.volume,
+                               "TIMESTAMP": d.strftime("%d-%b-%Y").upper()})
+            name = f"fo{d:%d%b%Y}bhav.csv".upper().replace("BHAV.CSV", "bhav.csv")
+        folder = tmp_path / "nse" / f"{d:%Y}"
+        folder.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(folder / f"{name}.zip", "w") as z:
+            z.writestr(name, df.to_csv(index=False))
+    with S() as s:
+        out = import_bhavcopy(s, tmp_path / "nse", "NIFTY", log=lambda *_: None)
+        got = load_snapshots(s, "NIFTY")
+        assert out["days"] == len(days) - 1 and out["skipped"] == 1
+        b = got[got.ts.dt.normalize() != days[0]]
+        assert (b.ts.dt.strftime("%H:%M") == "15:30").all() and (b.volume > 0).all()
+        D = prereg.load_data(s, "NIFTY", prereg.ResearchConfig(symbol="NIFTY"), True)
+    D.spot = D.spot.iloc[0:0]
+    t = prereg.premium_sell(D, {"sessions_before": 2, "entry": "15:25", "short_em": .6, "wing_em": .4})
+    assert len(t) >= 2 and (t.entry_ts.dt.strftime("%H:%M") == "15:30").all() and t.assumed_spread.all()
+
+
+def test_close_version_is_registered_with_its_own_unseen_dates(S):
+    with S() as s:
+        r = prereg.register(s, "NIFTY", "premium_sell_high_iv_close")
+    assert r.periods["development"] == ["2016-01-01", "2023-12-31"] and r.periods["excluded"][0] == "2025-04-01"
+    assert r.params["entry"] == "15:25" and r.params["iv_min"] == .18
