@@ -372,7 +372,7 @@ def main(argv=None):
                           f"Development {r.periods['development'][0]} to {r.periods['development'][1]}, holdout {r.periods['holdout'][0]} to "
                           f"{r.periods['holdout'][1]}, forward from {r.periods['forward_from']}. These are now fixed.")
             elif a.action == "diagnose":
-                print(prereg.format_diagnostics(prereg.condor_diagnostics(s, a.symbol)))
+                print(prereg.format_diagnostics(prereg.condor_diagnostics(s, a.symbol, key=a.key or "premium_sell")))
             else:
                 print(prereg.format_report(prereg.run(s, a.symbol)))
     elif a.cmd == "diagnose":

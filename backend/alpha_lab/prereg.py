@@ -54,6 +54,7 @@ class Definition:
     params: dict
     fn: object
     target: float              # the smallest net edge worth having, in `unit`, stated in advance; used for power
+    periods: dict | None = None  # fixed test dates instead of the usual split, e.g. to exclude the sample an idea came from
 
 
 @dataclass
@@ -151,8 +152,11 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
         snap = g[g.ts == g.ts.iloc[0]].assign(mid=lambda x: (x.bid + x.ask) / 2, assumed=lambda x: x.assumed.astype(float))
         c = snap.pivot_table(index="strike", columns="right", values=["bid", "ask", "mid", "assumed"])
         if exp not in settle.index:
-            no("Expiry not settled yet, or no index prices on expiry day")
-            continue
+            x_par = _parity_settle(S, exp)
+            if x_par is None:
+                no("Expiry not settled yet, or no index prices on expiry day")
+                continue
+            settle.loc[exp] = x_par
         if ("mid", "CE") not in c or ("mid", "PE") not in c:
             no("Calls or puts missing")
             continue
@@ -161,6 +165,10 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
             continue
         k0 = both.index[np.argmin(np.abs(both[("mid", "CE")] - both[("mid", "PE")]).to_numpy())]
         fwd = k0 + both.loc[k0, ("mid", "CE")] - both.loc[k0, ("mid", "PE")]
+        iv0 = _atm_iv(both, k0, fwd, g.ts.iloc[0], exp)
+        if p.get("iv_min") is not None and (iv0 is None or iv0 < p["iv_min"]):
+            no(f"At-the-money implied volatility below {p['iv_min']:.0%}")
+            continue
         em = p["short_em"] * (both.loc[k0, ("mid", "CE")] + both.loc[k0, ("mid", "PE")])
         calls, puts = c[("bid", "CE")].dropna().index, c[("bid", "PE")].dropna().index
         pick = lambda ks, at_least=None, at_most=None: (min((k for k in ks if k >= at_least), default=None) if at_least is not None
@@ -198,14 +206,32 @@ def premium_sell(D: Data, p: dict, spread_mult: float = 1.0) -> pd.DataFrame:
                "payout": pay, "qty": qty}
         row.update(_greeks(g.ts.iloc[0], exp, fwd, [(sc, "CE", -1, q("mid", sc, "CE")), (lc, "CE", 1, q("mid", lc, "CE")),
                                                     (sp, "PE", -1, q("mid", sp, "PE")), (lp, "PE", 1, q("mid", lp, "PE"))], qty))
-        row["iv_entry"] = _atm_iv(both, k0, fwd, g.ts.iloc[0], exp)
+        row["iv_entry"] = iv0
         row["iv_next"] = _iv_next(S, day, exp)
         prev = day_close[day_close.index < day]
         row["trend_before"] = float(prev.iloc[-1] / prev.iloc[-6] - 1) if len(prev) >= 6 else None
         rows.append(row)
     out = _finish(rows)
+    if len(out) and p.get("iv_min") is not None:
+        # Volatility episodes: qualifying entries less than 22 days apart belong to the same episode.
+        gap = pd.DatetimeIndex(out.day).to_series().diff().dt.days.fillna(999).to_numpy()
+        out["episode"] = np.cumsum(gap >= 22)
     out.attrs["skipped"] = skip
     return out
+
+
+def _parity_settle(S, exp):
+    """Index level on expiry day from the options themselves (put-call parity on the expiring series,
+    median over snapshots from 15:00), for history where index bars are not stored."""
+    d = pd.Timestamp(exp)
+    x = S[(S.ts.dt.normalize() == d) & (S.ts.dt.time >= time(15, 0)) & (pd.to_datetime(S.expiry) == d)]
+    if x.empty:
+        return None
+    w = x.assign(mid=(x.bid + x.ask) / 2).pivot_table(index=["ts", "strike"], columns="right", values="mid").dropna()
+    if w.empty or "CE" not in w or "PE" not in w:
+        return None
+    w = w.assign(d=(w.CE - w.PE).abs(), f=w.index.get_level_values("strike") + w.CE - w.PE).reset_index()
+    return float(w.sort_values("d").drop_duplicates("ts").f.median())
 
 
 def _tyears(ts, exp):
@@ -276,6 +302,18 @@ CATALOG = {d.key: d for d in [
                "the volatility that follows. Sellers are paid for bearing crash risk; the wings cap the loss.",
                "options", "bps of the most the trade can lose", {"sessions_before": 2, "entry": "10:00", "short_em": 1.0, "wing_em": 1.0},
                premium_sell, 300.0),
+    Definition("premium_sell_high_iv", "Sell defined-risk premium only when options are expensive",
+               "The premium sellers earn should be largest when fear is high and options are dear. Suggested by the 2025-26 "
+               "condors (all profit came from entries with at-the-money implied volatility of 18% or more), so it is judged only "
+               "on data that sample never touched: 2022 to March 2025, and forward from registration.",
+               "options", "bps of the most the trade can lose",
+               {"sessions_before": 2, "entry": "10:00", "short_em": 1.0, "wing_em": 1.0, "iv_min": 0.18,
+                "iv_definition": "Black-76, rate 6.5%, on mid prices at the first chain snapshot at or after 10:00, nearest expiry; "
+                                 "strike where call and put mids are closest; forward = strike + call - put; time = calendar minutes "
+                                 "to 15:30 on expiry / (365 x 24 x 60); average of the call and put implied volatilities"},
+               premium_sell, 300.0,
+               {"development": ["2022-01-01", "2024-09-30"], "holdout": ["2024-10-03", "2025-03-31"],
+                "excluded": ["2025-04-01", "registration"], "forward_from": "registration"}),
 ]}
 
 
@@ -295,6 +333,17 @@ def _periods(session, symbol: str, cfg: ResearchConfig) -> dict:
             "forward_from": d(sessions_of(fut.index)[-1] + np.timedelta64(1, "D"))}
 
 
+def _fixed(p: dict) -> dict:
+    """Fixed dates; 'registration' means today (exclusion) or tomorrow (forward)."""
+    today = now_ist().date()
+    out = {k: list(v) if isinstance(v, list) else v for k, v in p.items()}
+    if out.get("excluded") and out["excluded"][1] == "registration":
+        out["excluded"][1] = str(today)
+    if out.get("forward_from") == "registration":
+        out["forward_from"] = str(today + pd.Timedelta(days=1))
+    return out
+
+
 def register(session, symbol: str, key: str, params: dict | None = None, cfg: ResearchConfig | None = None) -> Registration:
     if key not in CATALOG:
         raise ValueError(f"Unknown hypothesis {key!r}. Known: {', '.join(CATALOG)}")
@@ -305,7 +354,8 @@ def register(session, symbol: str, key: str, params: dict | None = None, cfg: Re
     if old is not None:
         return old
     r = Registration(key=key, symbol=symbol, signature=sig, params=params, reason=CATALOG[key].reason,
-                     registered_at=now_ist(), periods=_periods(session, symbol, cfg), result={})
+                     registered_at=now_ist(), periods=_fixed(CATALOG[key].periods) if CATALOG[key].periods else _periods(session, symbol, cfg),
+                     result={})
     session.add(r)
     session.commit()
     return r
@@ -318,12 +368,24 @@ def _summary(t: pd.DataFrame, sessions: np.ndarray, cfg: ResearchConfig, edge: f
     if n == 0:
         return out
     net, day = t.net.to_numpy(float), pd.DatetimeIndex(t.day).to_numpy()
-    m, tt, k = daily_t(net, day)
+    # Episodes, where defined, are the unit of independence: trades in one volatility episode count once.
+    m, tt, k = daily_t(net, t.episode.to_numpy() if "episode" in t else day)
     out.update(gross=float(t.gross.mean()), cost=float(t.cost.mean()), net=m, t=tt, days=k,
                p=float(norm.sf(tt)) if n >= 3 else 1.0, win=float((net > 0).mean()),
                worst=float(net.min()), worst_month=None)
     months = t.assign(m=pd.DatetimeIndex(t.day).strftime("%Y-%m")).groupby("m").net.sum()
     out["worst_month"] = {"month": months.idxmin(), "net": float(months.min())} if len(months) else None
+    cum = np.cumsum(net)
+    out["drawdown"] = float((cum - np.maximum.accumulate(np.r_[0.0, cum])[1:]).min()) if n else None
+    out["worst_3"] = float(pd.Series(net).rolling(3).sum().min()) if n >= 3 else None
+    wins = net[net > 0]
+    out["tail_ratio"] = float(-net.min() / wins.mean()) if len(wins) and net.min() < 0 else None
+    if "episode" in t:
+        ep = t.assign(net_=net).groupby("episode").agg(start=("day", "min"), end=("day", "max"), trades=("net_", "size"), net=("net_", "sum"))
+        out["episodes"] = [{"start": str(pd.Timestamp(r.start).date()), "end": str(pd.Timestamp(r.end).date()), "trades": int(r.trades),
+                            "net": float(r.net)} for r in ep.itertuples()]
+        tot = ep.net.sum()
+        out["best_episode_share"] = float(ep.net.max() / tot) if tot > 0 else None
     pos = months[months > 0]
     out["best_month_share"] = float(pos.max() / months.sum()) if months.sum() > 0 else None
     # Stability: five blocks of sessions; Cochran's Q on block means.
@@ -361,6 +423,11 @@ def _gates(s: dict, q: float | None, cfg: ResearchConfig) -> dict:
                         f"Net {s['net']:+.1f} after costs, t {s['t']:+.2f}; false-discovery rate {q:.3f} across every registration for this symbol.")
     g["stable"] = (s["blocks_positive"] >= 3 and (s.get("stability_p") is None or s["stability_p"] >= .10),
                    f"{s['blocks_positive']} of {BLOCKS} periods positive" + (f"; stability p {s['stability_p']:.2f}." if s.get("stability_p") is not None else "."))
+    if "episodes" in s:
+        e, sh = s["episodes"], s.get("best_episode_share")
+        g["episodes"] = (len(e) >= 4 and sh is not None and sh <= .5,
+                         f"{len(e)} separate volatility episodes (at least 4 needed); "
+                         + ("no overall profit." if sh is None else f"the best supplies {sh:.0%} of the profit (at most 50%)."))
     share = s.get("best_month_share")
     g["months"] = (share is not None and share <= cfg.max_month_share,
                    "No overall profit." if share is None else f"The best month made {share:.0%} of the total net profit"
@@ -470,7 +537,8 @@ def format_report(d: dict) -> str:
     for r in d["registrations"]:
         res, s = r["result"], r["result"].get("development", {})
         per = r["periods"]
-        L += [f"{r['title']} ({r['key']}), registered {r['registered_at'][:10]}. {res.get('status', '')}",
+        L += [f"{r['title']} ({r['key']}), registered {r['registered_at'][:10]}. {res.get('status', '')}"
+              + (f"\n  Never judged on {per['excluded'][0]} to {per['excluded'][1]}: the sample this idea came from." if per.get("excluded") else ""),
               f"  Why it might work: {r['reason']}",
               f"  Settings, fixed: {json.dumps(r['params'])}. Results in {r['unit']}."]
         L.append(f"  Development {per['development'][0]} to {per['development'][1]}: {s.get('trades', 0)} trades"
@@ -488,7 +556,11 @@ def format_report(d: dict) -> str:
                      f"showing {res['edge_for_power']:g}, the smallest edge worth having (set in advance), would take about {s['needed_for_edge']:,} trades.")
         if s.get("trades"):
             wm = s.get("worst_month") or {}
-            L.append(f"  Risk: worst trade {fx(s['worst'])}; worst month {wm.get('month')} {fx(wm.get('net'))} in total.")
+            L.append(f"  Risk: worst trade {fx(s['worst'])}; worst month {wm.get('month')} {fx(wm.get('net'))} in total; "
+                     f"largest drawdown {fx(s.get('drawdown'))}; worst 3 trades in a row {fx(s.get('worst_3'))}"
+                     + (f"; worst loss = {s['tail_ratio']:.1f} average wins." if s.get("tail_ratio") else "."))
+            for e in s.get("episodes", [])[:20]:
+                L.append(f"    Episode {e['start']} to {e['end']}: {e['trades']} trades, net {fx(e['net'])}")
         ho = r["holdout"]
         if ho:
             L.append(f"  Holdout {per['holdout'][0]} to {per['holdout'][1]}, opened {ho['opened'][:10]}: {ho['trades']} trades, net {fx(ho.get('net'))}, "
@@ -504,14 +576,14 @@ def format_report(d: dict) -> str:
 
 
 # ---------------------------------------------------------------- premium-selling diagnostics
-def condor_diagnostics(session, symbol: str, cfg: ResearchConfig | None = None) -> dict:
+def condor_diagnostics(session, symbol: str, cfg: ResearchConfig | None = None, key: str = "premium_sell") -> dict:
     """Where the condors' result came from, on development (and forward) data only. Descriptive: it
     changes no setting and opens no holdout. Per trade: implied against realised move, premium against
     payout, entry Greeks, the change in implied volatility, and results by market regime and by cost."""
     cfg = cfg or ResearchConfig(symbol=symbol)
-    r = session.scalar(select(Registration).where(Registration.symbol == symbol, Registration.key == "premium_sell").order_by(Registration.id))
+    r = session.scalar(select(Registration).where(Registration.symbol == symbol, Registration.key == key).order_by(Registration.id))
     if r is None:
-        raise ValueError(f"premium_sell is not registered for {symbol}.")
+        raise ValueError(f"{key} is not registered for {symbol}.")
     D = load_data(session, symbol, cfg, True)
     a, b = r.periods["development"]
     keep = lambda t: pd.concat([_slice(t, a, b).assign(period="development"),

@@ -36,7 +36,7 @@ def test_every_registration_counts_in_the_correction(S):
             prereg.register(s, "BANKNIFTY", k)
         d = prereg.run(s, "BANKNIFTY")
         regs = d["registrations"]
-        assert len(regs) == 4                                  # three catalogue ideas plus the lookback-10 variant
+        assert len(regs) == len(prereg.CATALOG) + 1            # every catalogue idea plus the lookback-10 variant
         for r in regs:
             res = r["result"]
             assert res["status"] and res["q"] >= res["development"].get("p", 0) - 1e-12
@@ -153,3 +153,42 @@ def test_condor_diagnostics_add_up_and_never_use_the_holdout(S):
     assert not any(ho[0] <= x["entry"][:10] <= ho[1] for x in d["per_trade"])
     assert sum(v["trades"] for v in d["ratio"].values()) == d["trades"]
     assert "Is theta paying?" in prereg.format_diagnostics(d)
+
+
+def test_high_iv_condor_is_never_judged_on_its_discovery_sample(S):
+    with S() as s:
+        r = prereg.register(s, "NIFTY", "premium_sell_high_iv")
+        p = r.periods
+    today = str(prereg.now_ist().date())
+    assert p["development"] == ["2022-01-01", "2024-09-30"] and p["holdout"] == ["2024-10-03", "2025-03-31"]
+    assert p["excluded"] == ["2025-04-01", today] and p["forward_from"] > today
+    assert r.params["iv_min"] == .18 and "Black-76" in r.params["iv_definition"]
+
+
+def test_iv_filter_episodes_and_settlement_from_options(S):
+    with S() as s:
+        D = prereg.load_data(s, "BANKNIFTY", prereg.ResearchConfig(symbol="BANKNIFTY"), True)
+    base = {"sessions_before": 2, "entry": "10:00", "short_em": .6, "wing_em": .4}
+    allt = prereg.premium_sell(D, base)
+    cut = float(allt.iv_entry.median())
+    hi = prereg.premium_sell(D, {**base, "iv_min": cut})
+    assert 0 < len(hi) < len(allt) and (hi.iv_entry >= cut).all()
+    assert any("below" in k for k in hi.attrs["skipped"])
+    assert (np.diff(hi.episode) >= 0).all() and hi.episode.iloc[0] == 1
+    D.spot = D.spot.iloc[0:0]                                   # no index prices: settle from put-call parity instead
+    par = prereg.premium_sell(D, base)
+    m = allt.merge(par, on="day", suffixes=("", "_p"))
+    err = abs(m.settle_p / m.settle - 1)
+    assert len(m) > 3 and err.median() < .001 and err.max() < .01
+
+
+def test_episodes_count_once_in_the_significance_test():
+    days = pd.bdate_range("2024-01-01", periods=12)
+    t = prereg._finish([{"day": d, "end": d, "gross": 10.0 + (i % 3), "cost": 1.0} for i, d in enumerate(days)])
+    t["episode"] = np.repeat([1, 2, 3], 4)
+    cfg = prereg.ResearchConfig(symbol="NIFTY")
+    s = prereg._summary(t, days.to_numpy(), cfg, 5.0)
+    assert s["days"] == 3 and len(s["episodes"]) == 3
+    g = prereg._gates(s, .01, cfg)
+    assert g["episodes"][0] is False and "at least 4" in g["episodes"][1]
+    assert s["worst_3"] is not None and s["drawdown"] <= 0
