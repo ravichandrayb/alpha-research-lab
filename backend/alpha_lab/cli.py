@@ -9,6 +9,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pandas as pd
+from sqlalchemy import select
 
 from .config import SYMBOLS
 from .db import Job, Strategy, make_session, now_ist
@@ -75,6 +76,7 @@ def live_loop(S, symbols, once=False):
             if once or into >= 275:
                 for s in symbols:
                     _try(f"{s} options", lambda: col.snapshot_chain(s, now_ist()))
+                    _try(f"{s} futures quote", lambda: col.quote_future(s, now_ist()))
                 if not once:
                     time.sleep(max(0, 304 - (now_ist() - slot).total_seconds()))
                 slot = slot + timedelta(minutes=5)
@@ -105,11 +107,20 @@ def print_failures(S, job_id=None, every=False):
         if job is None:
             sys.exit("No finished job found.")
         hs = [{"id": h.id, "title": h.title, "engine": h.engine, "status": h.status, "failed_gate": h.failed_gate,
-               "evidence": h.evidence, "discovery": h.discovery}
+               "evidence": h.evidence, "discovery": h.discovery, "spec": h.spec}
               for h in s.scalars(select(Hypothesis).where(Hypothesis.job_id == job_id).order_by(Hypothesis.id))]
-    r = job_report(hs, job.config, (job.summary or {}).get("cost_bps"))
+    r = job_report(hs, job.config, (job.summary or {}).get("cost_bps"), job.summary)
     m = r["summary"]
     print(f"Job {job_id}, {job.symbol}\n{m['headline']}\n")
+    cov = (job.summary or {}).get("coverage")
+    if cov:
+        print("What was searched (discovery period; t-statistics use days as clusters)")
+        print(f"  {'Side':<6}{'Hold':>6}{'Tested':>9}{'Hold-only':>11}{'Best before':>13}{'Real':>6}{'Clear cost':>12}{'Shortlisted':>13}")
+        for c in cov:
+            print(f"  {c['direction']:<6}{c['minutes']:>4}m {c['tested']:>9,}{c['baseline_bps']:>+9.1f}bp{c['best_gross_bps']:>+11.1f}bp"
+                  f"{c['real_before_costs']:>6}{c['clear_costs']:>12}{c['shortlisted']:>13}")
+        print("  Hold-only: simply holding in that direction. Real: beats holding, before costs, after counting every attempt.\n"
+              "  Clear cost: t above 1.645 after costs.\n")
     print("Main cause")
     for k, n in m["by_cause"].items():
         print(f"  {k:<40}{n:>4}")
@@ -119,8 +130,15 @@ def print_failures(S, job_id=None, every=False):
     print("\nFlags (a candidate can have several)")
     for label, key in (("Fewer trades than the minimum", "too_few_trades"), ("Unstable from period to period", "unstable"),
                        ("Before-cost profit from one regime", "regime_concentrated"), ("Profitable before costs only", "profitable_before_costs_only"),
-                       ("  ...and significant before costs", "real_before_costs_only")):
+                       ("  ...and significant before costs", "real_before_costs_only"), ("Mostly market drift", "mostly_drift"),
+                       ("Too little data to detect a cost-sized edge", "underpowered")):
         print(f"  {label:<40}{m[key]:>4}")
+    if m["families"]:
+        print(f"\nFamilies of related candidates ({len(m['families'])} independent ideas)")
+        for f in m["families"]:
+            if f["size"] > 1:
+                why = ", ".join(x for x, v in (("conditions", f["max_conditions"]), ("trades", f["max_overlap"]), ("results", f["max_correlation"])) if v is not None and v >= .5)
+                print(f"  Family {f['family']} ({f['size']} candidates, lead #{f['lead_id']}): share {', '.join(f['shared']) or 'no single condition'}; overlap in {why or 'several ways'}")
     if every:
         f = lambda x, d=1: "n/a" if x is None else f"{x:+.{d}f}"
         print()
@@ -128,9 +146,11 @@ def print_failures(S, job_id=None, every=False):
             if not d["failed"]:
                 continue
             c, s_ = d["costs"], d["sample"]
+            dr = d["drift"]
             print(f"#{d['id']} {d['title']}\n   {d['cause_label']} (failed: {d['failed_gate_name']}). {d['verdict']['label']}. "
-                  f"Before costs {f(c['gross'])} bps, after {f(c['net'])}; {s_['trades']} trades"
-                  + (f", would need about {s_['trades_needed']:,}" if s_["trades_needed"] and s_["trades_needed"] > s_["trades"] else "") + ".")
+                  f"Before costs {f(c['gross'])} bps (holding alone {f(dr['baseline'])}), after {f(c['net'])}; {s_['trades']} trades"
+                  + (f", would need about {s_['trades_needed']:,} ({s_['sessions_needed']:,} sessions)" if s_["trades_needed"] and s_["sessions_needed"] and s_["trades_needed"] > s_["trades"] else "")
+                  + (f"; smallest detectable edge {s_['mde']:.1f} bps" if s_["mde"] else "") + ".")
 
 
 def _try(what, fn):
@@ -175,6 +195,12 @@ def main(argv=None):
     m = sub.add_parser("demo", help="simulated market, discovery and paper replay")
     m.add_argument("--edge", type=float, default=35.0, help="planted effect in bps; 0 for pure noise")
     m.add_argument("--seed", type=int, default=1)
+    ob = sub.add_parser("observe", help="keep a failed hypothesis as a research observation, or review them")
+    ob.add_argument("action", choices=["add", "list"])
+    ob.add_argument("hypothesis", type=int, nargs="?", help="hypothesis number (for add)")
+    ob.add_argument("--note", default="")
+    co = sub.add_parser("costs", help="what a round trip costs, item by item")
+    co.add_argument("--symbol", default="BANKNIFTY", choices=SYMBOLS)
     fa = sub.add_parser("failures", help="why a job's hypotheses failed")
     fa.add_argument("--job", type=int, help="job number (default: the latest finished job)")
     fa.add_argument("--all", action="store_true", help="list every candidate, not only the summary")
@@ -263,17 +289,46 @@ def main(argv=None):
             d = replay(S, i, cut[0], cut[-1], demo=True)
             print(f"  Replayed strategy {i} on the 60 sessions after discovery: {d.get('trades', 0)} trades, "
                   f"{d.get('live') or 0:+.1f} bps each (validated {d.get('expected') or 0:+.1f}), {d.get('status', 'no trades')}")
+    elif a.cmd == "observe":
+        from .db import Observation
+        from .observations import keep, review
+        with S() as s:
+            if a.action == "add":
+                if not a.hypothesis:
+                    sys.exit("Give the hypothesis number: observe add 40")
+                o = keep(s, a.hypothesis, a.note)
+                print(f"Kept hypothesis {a.hypothesis} as observation {o.id}. Its rule is frozen; it will only be checked on data it has not seen.")
+            else:
+                obs = list(s.scalars(select(Observation).order_by(Observation.id)))
+                if not obs:
+                    print("No observations kept yet. Keep one with: observe add <hypothesis number>")
+                for o in obs:
+                    r = review(s, o)
+                    print(f"\nObservation {r['id']} (hypothesis {r['hypothesis_id']}, {r['symbol']}): {r['title']}" + (f"\n  Note: {r['note']}" if r["note"] else ""))
+                    for c in r["checks"]:
+                        if not c.get("trades"):
+                            print(f"  {c['kind']}, {c['symbol']}: no trades yet" + (f" ({c['error']})" if c.get("error") else "."))
+                            continue
+                        iv = c["interval"]
+                        print(f"  {c['kind']}, {c['symbol']}, {c['from']} to {c['to']}: {c['trades']} trades, before costs {c['gross']:+.1f} bps, "
+                              f"after {c['net']:+.1f} (90% range {iv['low']:+.1f} to {iv['high']:+.1f}), t {c['t']:.1f}")
+    elif a.cmd == "costs":
+        from .cost_report import format_report, report
+        with S() as s:
+            print(format_report(report(s, a.symbol)))
     elif a.cmd == "failures":
         print_failures(S, a.job, a.all)
     elif a.cmd == "purge-synthetic":
-        from sqlalchemy import delete, select
+        from sqlalchemy import delete
         from .data.store import delete_synthetic
-        from .db import Decision, HoldoutLook, Hypothesis, PaperPosition, Pattern
+        from .db import Decision, HoldoutLook, Hypothesis, Observation, PaperPosition, Pattern
         with S() as s:
             jobs = [j.id for j in s.scalars(select(Job)) if (j.summary or {}).get("synthetic") or j.status == "failed"]
             strat = select(Strategy.id).where(Strategy.synthetic)
             for M, cond in ((PaperPosition, PaperPosition.strategy_id.in_(strat)), (Decision, Decision.strategy_id.in_(strat)),
-                            (Strategy, Strategy.synthetic), (Hypothesis, Hypothesis.job_id.in_(jobs)), (Pattern, Pattern.job_id.in_(jobs)),
+                            (Strategy, Strategy.synthetic),
+                            (Observation, Observation.hypothesis_id.in_(select(Hypothesis.id).where(Hypothesis.job_id.in_(jobs)))),
+                            (Hypothesis, Hypothesis.job_id.in_(jobs)), (Pattern, Pattern.job_id.in_(jobs)),
                             (HoldoutLook, HoldoutLook.job_id.in_([j for j in jobs])), (Job, Job.id.in_(jobs))):
                 s.execute(delete(M).where(cond).execution_options(synchronize_session=False))
             print(f"Removed {delete_synthetic(s):,} simulated rows and {len(jobs)} job(s).")

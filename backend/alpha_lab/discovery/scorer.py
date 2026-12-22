@@ -6,7 +6,7 @@ import pandas as pd
 from scipy.stats import norm
 
 from ..strategy.rules import freeze, term_mask
-from ..validation.stats import benjamini_hochberg
+from ..validation.stats import benjamini_hochberg, daily_t
 
 
 def _key(t):
@@ -22,6 +22,8 @@ def score_all(proposals: list[tuple[str, list]], feats: pd.DataFrame, fwd: dict,
     c = float(np.nanmean(cost))
     ret = {h: np.nan_to_num(fwd[h] * 1e4) for h in cfg.horizons}
     valid = {h: ~np.isnan(fwd[h]) for h in cfg.horizons}
+    # Simply holding: every conditional result is compared with this, so drift is not mistaken for discovery.
+    base = {h: float(ret[h][valid[h]].mean()) if valid[h].any() else 0.0 for h in cfg.horizons}
     rows = []
     for i, (engine, terms) in enumerate(proposals):
         m = None
@@ -45,37 +47,79 @@ def score_all(proposals: list[tuple[str, list]], feats: pd.DataFrame, fwd: dict,
             if se <= 0:
                 continue
             for direction in (1, -1):
-                rows.append((i, engine, direction, h, tot, days, direction * mean, (direction * mean - c) / se, direction * mean / se))
+                rows.append((i, engine, direction, h, tot, days, direction * mean, (direction * mean - c) / se, direction * mean / se,
+                             direction * (mean - base[h]) / se))
         if progress and i % 500 == 0:
             progress(i / len(proposals))
-    df = pd.DataFrame(rows, columns=["proposal", "engine", "direction", "horizon", "rows", "days", "gross_bps", "t_net", "t_gross"])
+    df = pd.DataFrame(rows, columns=["proposal", "engine", "direction", "horizon", "rows", "days", "gross_bps", "t_net", "t_gross", "t_excess"])
     df["p_net"] = norm.sf(df.t_net)
     # Two separate questions. Here: is the relationship real, given how many were tried (before costs)?
     # Whether it also pays after costs is judged later, on data this search never saw.
     df["p_gross"] = norm.sf(df.t_gross)
     df["q_gross"] = benjamini_hochberg(df.p_gross.to_numpy()) if len(df) else []
+    df["p_excess"] = norm.sf(df.t_excess)
+    df["q_excess"] = benjamini_hochberg(df.p_excess.to_numpy()) if len(df) else []
     return df
 
 
 def shortlist(scores: pd.DataFrame, proposals, feats, cfg, keep: set[int]) -> pd.DataFrame:
-    """Best candidates first, skipping any that fire on mostly the same bars as a better one."""
+    """Best candidates first, skipping any that fire on mostly the same bars as a better one.
+
+    Ranking everything on one list lets whichever direction and holding period clears a fixed cost
+    most easily (in a rising market: long, longest hold) fill every place. So each direction and
+    holding period first gets an equal share of the places for its own best candidates, and only
+    then are the rest filled from the overall ranking. Candidates that lose after costs even on
+    the data they were found in are never sent on.
+    """
     picked, masks = [], []
-    for row in scores.sort_values("t_net", ascending=False).itertuples():
-        if len(picked) >= cfg.shortlist or row.t_net < 0:
-            break
-        if row.proposal in keep:
-            continue
+
+    def take(row):
+        if row.proposal in keep or row.Index in picked:
+            return False
         rule = freeze({"terms": proposals[row.proposal][1]}, feats)
         m = np.ones(len(feats), bool)
         for t in rule["terms"]:
             m &= term_mask(t, feats)
         if any(d == row.direction and (m & o).sum() > cfg.max_overlap * min(m.sum(), o.sum()) for o, d in masks):
-            continue
+            return False
         picked.append(row.Index)
         masks.append((m, row.direction))
+        return True
+
+    ranked = scores[scores.t_net > 0].sort_values("t_net", ascending=False)
+    cells = ranked.groupby(["direction", "horizon"]) if cfg.balance_shortlist else []
+    share = cfg.shortlist // max(len(scores.groupby(["direction", "horizon"])), 1) if cfg.balance_shortlist else 0
+    for _, cell in cells:
+        n = 0
+        for row in cell.itertuples():
+            if n >= share:
+                break
+            n += take(row)
+    for row in ranked.itertuples():
+        if len(picked) >= cfg.shortlist:
+            break
+        take(row)
     # User-written questions always go through, in their better direction, whatever they scored.
     for i in keep:
         mine = scores[scores.proposal == i]
         if len(mine):
             picked.append(mine.t_net.idxmax())
     return scores.loc[list(dict.fromkeys(picked))]
+
+
+def coverage(scores: pd.DataFrame, chosen: pd.DataFrame, feats: pd.DataFrame, fwd: dict, cost: float) -> list[dict]:
+    """For every direction and holding period: how much was searched, how good the best was, and
+    how much simply holding would have made (the drift every conditional result competes with)."""
+    day = feats.index.normalize().to_numpy()
+    out = []
+    for (d, h), g in scores.groupby(["direction", "horizon"]):
+        ok = ~np.isnan(fwd[h])
+        base, base_t, _ = daily_t(d * fwd[h][ok] * 1e4, day[ok])
+        out.append({"direction": "long" if d > 0 else "short", "horizon": int(h), "minutes": int(h) * 5, "tested": int(len(g)),
+                    "baseline_bps": base, "baseline_t": base_t, "cost_bps": cost,
+                    "best_gross_bps": float(g.gross_bps.max()), "best_t_gross": float(g.t_gross.max()),
+                    "median_t_gross": float(g.t_gross.median()), "beat_zero": int((g.q_gross <= .10).sum()),
+                    "real_before_costs": int((g.q_excess <= .10).sum()),
+                    "clear_costs": int((g.t_net > 1.645).sum()), "best_t_net": float(g.t_net.max()),
+                    "shortlisted": int(((chosen.direction == d) & (chosen.horizon == h)).sum())})
+    return out

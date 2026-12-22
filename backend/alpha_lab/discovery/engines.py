@@ -95,6 +95,41 @@ def beam_keys(beam):
     return {tuple(sorted(t["f"] for t in terms)) for terms in beam}
 
 
+REGIME_VOL = {"Calm": (0.0, .33), "Normal": (.33, .67), "Volatile": (.67, 1.0)}
+REGIME_TREND = {"falling": (0.0, .5), "rising": (.5, 1.0)}
+
+
+def regimes(feats, fwd, cfg, log):
+    """Conditional research: the most informative conditions, tested inside each market regime.
+
+    An effect that exists only in volatile, falling markets is invisible on average and easy to
+    miss. Regimes are built from past-only characteristics: the week's realised volatility
+    (three bands) and the last five sessions' trend (two halves).
+    """
+    if "vol_level" not in feats or "price_trend_375" not in feats:
+        return []
+    day = feats.index.normalize().to_numpy()
+    from ..validation.stats import daily_t
+    from ..strategy.rules import freeze, mask
+    table, specs = [], []
+    top = [f for f, _ in rank_features(feats, fwd[cfg.horizons[len(cfg.horizons) // 2]], cfg.regime_features, cfg.seed)
+           if f not in ("vol_level", "price_trend_375")]
+    for vname, vr in REGIME_VOL.items():
+        for tname, tr in REGIME_TREND.items():
+            base = [q("vol_level", *vr), q("price_trend_375", *tr)]
+            m = mask(freeze({"terms": base}, feats), feats)
+            row = {"regime": f"{vname}, {tname}", "share": float(m.mean())}
+            for h in cfg.horizons:
+                ok = m & ~np.isnan(fwd[h])
+                mean, t, _ = daily_t(fwd[h][ok] * 1e4, day[ok])
+                row[f"long_{h * 5}m"], row[f"t_{h * 5}m"] = mean, t
+            table.append(row)
+            specs += [base + [q(f, *b)] for f in top for b in ((0, .2), (.8, 1), (0, .33), (.67, 1))]
+    log("regimes", "Drift in each market regime", "Average move from simply holding long, before costs, in each regime of the discovery period. "
+        "Conditional effects inside each regime are compared with this, not with zero.", {"regimes": table, "horizons": [h * 5 for h in cfg.horizons]})
+    return specs
+
+
 def clustering(feats, fwd, cfg, log):
     specs, mid = [], cfg.horizons[len(cfg.horizons) // 2]
     top = [f for f, _ in rank_features(feats, fwd[mid], 10, cfg.seed)]

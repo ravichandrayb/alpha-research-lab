@@ -95,3 +95,29 @@ def test_api(found):
     r = c.post("/api/alpha/jobs", json={"symbol": "BANKNIFTY", "options": {"shortlist": 10}})
     assert r.status_code == 201 and launched == [r.json["id"]]
     assert c.post("/api/alpha/jobs", json={"symbol": "BANKNIFTY"}).status_code == 409
+
+
+def test_coverage_families_and_observations_on_a_real_job(found):
+    from alpha_lab.db import Hypothesis, Job, Observation
+    from alpha_lab.observations import keep, review
+    S, i, out = found
+    assert {(c["direction"], c["minutes"]) for c in out["coverage"]} == {(d, m) for d in ("long", "short") for m in (15, 30, 60)}
+    assert out["families"]["count"] <= out["families"]["candidates"]
+    assert "stt" in out["cost_breakdown"]
+    with S() as s:
+        hs = s.scalars(select(Hypothesis).where(Hypothesis.job_id == i)).all()
+        fams = {}
+        for h in hs:
+            f = h.evidence["family"]
+            assert h.id in f["member_ids"] and f["lead_id"] in f["member_ids"]
+            fams.setdefault(f["family"], set()).add(f["lead_id"])
+        assert all(len(v) == 1 for v in fams.values())
+        h = next(h for h in hs if h.status == "rejected")
+        o = keep(s, h.id, "worth watching")
+        assert keep(s, h.id).id == o.id                                     # keeping twice changes nothing
+        frozen = dict(o.rule)
+        assert all(t.get("above") is not None or t.get("upto") is not None for t in frozen["terms"] if "f" in t)
+        r = review(s, o)
+        assert r["checks"][0]["kind"] == "New data" and r["checks"][0]["trades"] == 0   # nothing after the job's data yet
+        assert any(c["kind"] == "Other index" and c["symbol"] == "NIFTY" for c in r["checks"])
+        assert s.get(Observation, o.id).rule == frozen

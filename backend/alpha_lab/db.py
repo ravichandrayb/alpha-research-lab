@@ -52,6 +52,30 @@ class OptionSnapshot(Base):
     source = Column(String(20), nullable=False)
 
 
+class FutureQuote(Base):
+    """Top of the book for the near future, recorded by the live collector, to measure the real spread."""
+    __tablename__ = "future_quotes"
+    symbol = Column(String(20), primary_key=True)
+    ts = Column(DateTime, primary_key=True)
+    bid = Column(Float)
+    ask = Column(Float)
+    bid_qty = Column(Float)
+    ask_qty = Column(Float)
+    ltp = Column(Float)
+
+
+class Observation(Base):
+    """A hypothesis kept for further research. Its rule is frozen when it is kept and never re-tuned."""
+    __tablename__ = "observations"
+    id = Column(Integer, primary_key=True)
+    hypothesis_id = Column(Integer, ForeignKey("hypotheses.id"), nullable=False, unique=True)
+    symbol = Column(String(20), nullable=False)
+    rule = Column(JSON, nullable=False)
+    data_end = Column(DateTime, nullable=False)       # last bar the rule could have seen
+    note = Column(Text)
+    created_at = Column(DateTime, default=now_ist)
+
+
 class Job(Base):
     __tablename__ = "discovery_jobs"
     id = Column(Integer, primary_key=True)

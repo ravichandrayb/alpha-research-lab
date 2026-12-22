@@ -95,19 +95,21 @@ python -m alpha_lab.cli live            # leave running in market hours: collect
 
 1. **Characteristics.** 144 measures of price, volume, positioning, options, volatility, index relationships and timing. Each is recomputed with later data deleted; any that changes was using the future and is dropped.
 2. **Split.** By session, in time order: 50% discovery, 30% validation, 20% holdout.
-3. **Search.** Five engines propose conditions using discovery data only: conditional statistics, stepwise refinement, market states (K-means, Gaussian mixture, hidden Markov), tree models (random forest, XGBoost) and time-series tests. Your own questions in `backend/config/questions.yaml` are tested alongside.
-4. **Validation.** The best 40 distinct candidates face twelve gates.
-5. **Paper trading.** You choose which accepted strategies to start.
+3. **Search.** Six engines propose conditions using discovery data only: conditional statistics, stepwise refinement, conditions within each market regime (volatility band and trend), market states (K-means, Gaussian mixture, hidden Markov), tree models (random forest, XGBoost) and time-series tests. Your own questions in `backend/config/questions.yaml` are tested alongside.
+4. **Shortlist.** Each direction (long, short) and holding period gets an equal share of the 40 places for its own best candidates, so a rising market cannot fill the list with long trades. The rest go to the best overall.
+5. **Families.** Candidates that share conditions, enter on the same bars or move together on the discovery period are grouped. The strongest on discovery data leads each family, chosen before validation, and only leads are tested for significance on fresh data.
+6. **Validation.** Every candidate faces twelve gates.
+7. **Paper trading.** You choose which accepted strategies to start.
 
 | Gate | What it requires |
 |---|---|
 | No look-ahead | No input changes when later data is deleted |
 | No leakage | Training and test sessions separated by an embargo |
-| Survives the count of everything tried | False-discovery rate of 10% or less over every hypothesis in the run |
+| Survives the count of everything tried | Beats simply holding in the same direction, before costs, at a false-discovery rate of 10% or less over every hypothesis in the run |
 | Purged cross-validation | Profitable after costs in at least 60% of held-out blocks |
 | Enough trades | 40 or more in validation |
 | Walk-forward | Profitable overall and in at least 60% of steps, re-learning cut-offs each time |
-| Significant on fresh data | False-discovery rate of 10% or less over all candidates |
+| Significant on fresh data | False-discovery rate of 10% or less over the independent families (only each family's lead is tested) |
 | Survives higher costs | Still profitable with slippage 1.5 times higher |
 | Survives a late entry | Still profitable when entered one bar late |
 | Stable across regimes | Profitable in at least 60% of volatility and trend regimes |
@@ -136,6 +138,14 @@ Tested on simulated markets of 600 sessions, with no hint from `questions.yaml`:
 
 So it is built to miss a modest real edge sooner than report a false one. **It has not been run on real market data, and nothing here shows that a tradable edge exists.** Expect most runs to accept nothing. This is research software, not investment advice.
 
+## Costs
+
+```bash
+python -m alpha_lab.cli costs --symbol BANKNIFTY
+```
+
+Prints each part of a futures round trip. At today's rates for BANKNIFTY that is about 7.9 bps, of which 5.0 is STT (0.05% on the sell side since April 2026), 0.9 is other charges and brokerage, and 2.0 is **assumed** slippage (1 bp each side). `live` records the futures bid and ask every 5 minutes; once it has, this command shows the measured spread next to the assumption. Change `slippage_bps` only if weeks of measured quotes support it. With recorded option quotes it also estimates what the same exposure costs through an at-the-money option, before time decay.
+
 ## Failure analysis
 
 Most runs accept nothing, so the useful question is why. For any finished job:
@@ -153,7 +163,20 @@ The **Failure analysis** tab shows the same, and each evidence report has a sect
 - the result before and after costs, and whether the before-cost move was itself significant;
 - whether the failure is conclusive (the 90% range of its after-cost result is below zero) or only inconclusive.
 
-It reads the evidence each job already stored, so it works on past jobs.
+It also shows what was searched for every direction and holding period, what simply holding made in each, the cost breakdown, and the families of related candidates.
+
+Jobs run before the families and coverage were added show the per-hypothesis analysis only.
+
+### Research observations
+
+A failed hypothesis can still point at something worth watching. Keep it from its evidence report, or:
+
+```bash
+python -m alpha_lab.cli observe add 40 --note "strong before costs"
+python -m alpha_lab.cli observe list
+```
+
+Its rule is frozen when kept and is only ever checked on data it has not seen: sessions after the job's last date, and the other indices (with cut-offs learned on each index's own discovery period). It cannot be re-tuned. A variation of it is a new hypothesis and belongs in a new job.
 
 ## Settings
 

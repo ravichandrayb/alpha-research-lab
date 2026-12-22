@@ -29,6 +29,8 @@ CAUSES = {
     "regime": "One market regime only",
     "month": "One lucky month",
     "holdout": "Failed the final holdout",
+    "variant": "Variant of a stronger hypothesis",
+    "drift": "Mostly market drift",
 }
 VERDICTS = {
     "against": "Conclusively unprofitable",
@@ -50,7 +52,10 @@ def _se(v: dict) -> float | None:
     return abs(net / t)
 
 
-def sample_and_stability(ev: dict, min_trades: int) -> dict:
+POWER_Z = Z + 0.84             # one-sided 5% test with 80% power
+
+
+def sample_and_stability(ev: dict, min_trades: int, cost: float | None = None, sessions: int | None = None) -> dict:
     v = ev.get("validation") or {}
     folds = [f for f in (ev.get("wf_folds") or []) + (ev.get("cv_folds") or []) if f.get("trades")]
     nets = [f["net"] for f in folds if f.get("net") is not None]
@@ -69,11 +74,20 @@ def sample_and_stability(ev: dict, min_trades: int) -> dict:
     out["too_few"] = out["trades"] < min_trades
     # How many trades the same average would need to be significant, if it held up.
     net, se = _num(v.get("net")), _se(v)
-    if net and net > 0 and se and out["trades"]:
+    gross = _num(v.get("gross"))
+    out["trades_needed"] = out["sessions_needed"] = out["mde"] = None
+    out["trades_per_session"] = out["trades"] / sessions if sessions else None
+    if se and out["trades"]:
         sd_trade = se * math.sqrt(out["trades"])
-        out["trades_needed"] = int(math.ceil((Z * sd_trade / net) ** 2))
-    else:
-        out["trades_needed"] = None
+        # Smallest after-cost edge this many trades could detect 80% of the time.
+        out["mde"] = POWER_Z * se
+        if net and net > 0:
+            out["trades_needed"] = int(math.ceil((Z * sd_trade / net) ** 2))
+            if out["trades_per_session"]:
+                out["sessions_needed"] = int(math.ceil(out["trades_needed"] / out["trades_per_session"]))
+    # Underpowered: even an edge as large as the whole cost could not be reliably detected.
+    out["underpowered"] = bool(out["too_few"] or (out["mde"] is not None and cost and out["mde"] > cost))
+    out["evidence"] = ("too_few" if out["too_few"] else "underpowered" if out["underpowered"] else "adequate")
     return out
 
 
@@ -112,6 +126,16 @@ def cost_effect(ev: dict, disc: dict, cost_bps: float | None) -> dict:
     return out
 
 
+def drift(ev: dict) -> dict:
+    """How much of the before-cost result simply holding in the same direction would also have made."""
+    b, v = ev.get("baseline") or {}, ev.get("validation") or {}
+    gross, base = _num(v.get("gross")), _num(b.get("gross"))
+    out = {"baseline": base, "baseline_t": _num(b.get("t")), "excess": _num(b.get("excess"))}
+    out["share"] = base / gross if gross and gross > 0 and base is not None else None
+    out["mostly_drift"] = bool(gross is not None and gross > 0 and base is not None and base > 0 and (out["excess"] or 0) <= .5 * gross)
+    return out
+
+
 def verdict(ev: dict) -> dict:
     v = ev.get("validation") or {}
     iv = v.get("interval") or {}
@@ -127,7 +151,7 @@ def verdict(ev: dict) -> dict:
     return {"key": key, "label": VERDICTS[key], "detail": why, "low": lo, "high": hi}
 
 
-def cause(failed: str | None, s: dict, r: dict, c: dict) -> str | None:
+def cause(failed: str | None, s: dict, r: dict, c: dict, fam: dict | None = None, d: dict | None = None) -> str | None:
     if failed is None:
         return None
     if failed in ("lookahead", "leakage"):
@@ -144,7 +168,11 @@ def cause(failed: str | None, s: dict, r: dict, c: dict) -> str | None:
         return "month"
     if failed == "holdout":
         return "holdout"
+    if failed == "validation_fdr" and fam and not fam.get("lead"):
+        return "variant"
     # purged_cv, walk_forward, validation_fdr: say which underlying reason fits best.
+    if d and d["mostly_drift"] and c["profitable_before_costs"]:
+        return "drift"
     if c["costs_killed_it"]:
         return "costs"
     if s["unstable"]:
@@ -154,24 +182,28 @@ def cause(failed: str | None, s: dict, r: dict, c: dict) -> str | None:
     return "no_edge"
 
 
-def diagnose(h: dict, cfg: dict, cost_bps: float | None = None) -> dict:
+def diagnose(h: dict, cfg: dict, cost_bps: float | None = None, sessions: int | None = None) -> dict:
     """`h` has `status`, `failed_gate`, `evidence` and `discovery`, as stored on a hypothesis."""
     ev, gates = h.get("evidence") or {}, (h.get("evidence") or {}).get("gates") or []
     failed = h.get("failed_gate")
-    s = sample_and_stability(ev, int(cfg.get("min_trades", 40)))
     c = cost_effect(ev, h.get("discovery") or {}, cost_bps)
+    s = sample_and_stability(ev, int(cfg.get("min_trades", 40)), c["cost"], sessions)
     r = regime_concentration(ev, int(cfg.get("min_regime_trades", 10)), c["cost"])
-    key = cause(failed, s, r, c) if h.get("status") == "rejected" else None
+    dr = drift(ev)
+    fam = ev.get("family")
+    key = cause(failed, s, r, c, fam, dr) if h.get("status") == "rejected" else None
     g = next((x for x in gates if x["key"] == failed), None)
     return {"failed": h.get("status") == "rejected", "failed_gate": failed, "failed_gate_name": g["name"] if g else None,
             "gate_detail": g["detail"] if g else None, "cause": key, "cause_label": CAUSES.get(key),
             "gates_failed": [x["name"] for x in gates if x["passed"] is False],
-            "sample": s, "regime": r, "costs": c, "verdict": verdict(ev)}
+            "sample": s, "regime": r, "costs": c, "drift": dr, "family": fam, "verdict": verdict(ev)}
 
 
-def job_report(hypotheses: list[dict], cfg: dict, cost_bps: float | None) -> dict:
-    items = [{"id": h["id"], "title": h["title"], "engine": h["engine"], "status": h["status"], **diagnose(h, cfg, cost_bps)}
-             for h in hypotheses]
+def job_report(hypotheses: list[dict], cfg: dict, cost_bps: float | None, summary: dict | None = None) -> dict:
+    summary = summary or {}
+    sessions = ((summary.get("periods") or {}).get("validation") or [None, None, None])[2]
+    items = [{"id": h["id"], "title": h["title"], "engine": h["engine"], "status": h["status"], "spec": h.get("spec"),
+              **diagnose(h, cfg, cost_bps, sessions)} for h in hypotheses]
     failed = [d for d in items if d["failed"]]
     count = lambda f: sum(1 for d in failed if f(d))
     by_cause = {}
@@ -180,7 +212,7 @@ def job_report(hypotheses: list[dict], cfg: dict, cost_bps: float | None) -> dic
     by_verdict = {}
     for d in failed:
         by_verdict[d["verdict"]["label"]] = by_verdict.get(d["verdict"]["label"], 0) + 1
-    summary = {
+    counts = {
         "candidates": len(items), "failed": len(failed),
         "by_cause": dict(sorted(by_cause.items(), key=lambda kv: -kv[1])),
         "by_verdict": dict(sorted(by_verdict.items(), key=lambda kv: -kv[1])),
@@ -189,17 +221,23 @@ def job_report(hypotheses: list[dict], cfg: dict, cost_bps: float | None) -> dic
         "regime_concentrated": count(lambda d: d["regime"]["concentrated"]),
         "profitable_before_costs_only": count(lambda d: d["costs"]["costs_killed_it"]),
         "real_before_costs_only": count(lambda d: d["costs"]["costs_killed_it"] and d["costs"]["real_before_costs"]),
-        "cost_bps": cost_bps,
+        "underpowered": count(lambda d: d["sample"]["evidence"] == "underpowered"),
+        "mostly_drift": count(lambda d: d["drift"]["mostly_drift"]),
+        "cost_bps": cost_bps, "cost_breakdown": summary.get("cost_breakdown"), "coverage": summary.get("coverage"),
     }
-    summary["headline"] = headline(summary)
-    return {"summary": summary, "items": items}
+    out = {**counts, "families": families_of(items)}
+    out["headline"] = headline(out)
+    return {"summary": out, "items": items}
 
 
 def headline(s: dict) -> str:
     if not s["failed"]:
         return "Nothing failed." if s["candidates"] else "No candidates reached validation."
     top, n = next(iter(s["by_cause"].items()))
+    fams = s.get("families") or []
     parts = [f"{s['failed']} of {s['candidates']} candidates failed. The most common cause: {top.lower()} ({n})."]
+    if fams and len(fams) < s["candidates"]:
+        parts.append(f"The {s['candidates']} candidates are {len(fams)} independent ideas; the rest are variations of them.")
     if s["profitable_before_costs_only"]:
         parts.append(f"{s['profitable_before_costs_only']} made money before costs but not after"
                      + (f", {s['real_before_costs_only']} of them significantly." if s["real_before_costs_only"] else "."))
@@ -207,3 +245,21 @@ def headline(s: dict) -> str:
     if inc:
         parts.append(f"{inc} are inconclusive rather than disproven: more data could change the answer.")
     return " ".join(parts)
+
+
+def families_of(items: list[dict]) -> list[dict]:
+    """Families of related candidates, largest first, with what their members share."""
+    groups: dict = {}
+    for d in items:
+        f = d.get("family")
+        if f:
+            groups.setdefault(f["family"], []).append(d)
+    out = []
+    for k, ds in groups.items():
+        lead = next((d for d in ds if d["family"].get("lead")), ds[0])
+        f = lead["family"]
+        out.append({"family": k, "size": len(ds), "lead_id": lead["id"], "lead_title": lead["title"], "lead_status": lead["status"],
+                    "members": [{"id": d["id"], "title": d["title"], "status": d["status"]} for d in ds],
+                    "shared": f.get("shared") or [], "max_overlap": f.get("max_overlap"), "max_correlation": f.get("max_correlation"),
+                    "max_conditions": f.get("max_conditions")})
+    return sorted(out, key=lambda f: (-f["size"], f["family"]))

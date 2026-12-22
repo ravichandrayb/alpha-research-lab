@@ -49,6 +49,35 @@ def futures_round_trip(price: float, qty: int, on: date) -> float:
     return brokerage + turnover * stt + exch + sebi + turnover * STAMP_FUT + GST * (brokerage + exch + sebi)
 
 
+def futures_breakdown(price: float, symbol: str, on: date, lots: int = 1, slippage_bps: float = 1.0) -> dict:
+    """Each part of a futures round trip, in basis points of notional. `slippage_bps` is per side
+    and stands for half the bid-ask spread plus market impact; it is an assumption unless measured."""
+    _, stt, _, txn, _ = _at(SCHEDULE, on)
+    qty = lot_size(symbol, on) * lots
+    turnover = price * qty
+    brokerage = 2 * min(BROKERAGE, turnover * BROKERAGE_FUT_PCT)
+    exch, sebi = 2 * turnover * txn, 2 * turnover * SEBI
+    parts = {"stt": turnover * stt, "exchange": exch, "brokerage": brokerage, "gst": GST * (brokerage + exch + sebi),
+             "stamp": turnover * STAMP_FUT, "sebi": sebi}
+    out = {k: v / turnover * 1e4 for k, v in parts.items()}
+    out["slippage"] = 2 * slippage_bps
+    out["statutory"] = out["stt"] + out["exchange"] + out["gst"] + out["stamp"] + out["sebi"]
+    out["total"] = out["statutory"] + out["brokerage"] + out["slippage"]
+    out.update(price=price, qty=qty, stt_rate=stt, on=on.isoformat())
+    return out
+
+
+def option_round_trip_bps(premium: float, half_spread: float, spot: float, delta: float, symbol: str, on: date) -> dict:
+    """What the same directional exposure costs through one at-the-money option bought and sold,
+    in basis points of the index exposure it gives (premium times delta, per unit of index)."""
+    qty = lot_size(symbol, on)
+    charges = option_order_cost(premium, qty, "BUY", on) + option_order_cost(premium, qty, "SELL", on)
+    spread = 2 * half_spread * qty
+    exposure = delta * spot * qty
+    return {"charges": charges / exposure * 1e4, "spread": spread / exposure * 1e4,
+            "total": (charges + spread) / exposure * 1e4, "premium": premium, "delta": delta}
+
+
 def futures_cost_bps(price: float, symbol: str, on: date, lots: int = 1, slippage_bps: float = 1.0) -> float:
     """Round-trip charges plus slippage, in basis points of notional."""
     qty = lot_size(symbol, on) * lots
