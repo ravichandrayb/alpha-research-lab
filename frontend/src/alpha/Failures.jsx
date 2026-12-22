@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { get, post, useData } from './api'
+import ResearchDiagnosis from './Diagnosis'
 import { Badge, Button, Card, Empty, Load, Stat, Table, Td, bps, int } from './ui'
 
 const R = (label) => ({ label, right: true })
@@ -206,6 +207,7 @@ export function Failures({ job, onOpen }) {
           <Stat label="Killed by costs" value={int(s.profitable_before_costs_only)} sub={`${s.real_before_costs_only} significant before costs`} />
         </div>
       </Card>
+      <ResearchDiagnosis job={j} />
       {s.prior_runs?.length > 0 && (
         <Card title="This data was searched before" note="Every re-search counts as more attempts. An idea already judged on the holdout cannot pass on it again; it needs new data.">
           <ul className="space-y-1 text-sm text-slate-300">{s.prior_runs.map((p) => <li key={p.job}>Job {p.job}: {Object.entries(p.changed).map(([k, v]) => `${k} ${JSON.stringify(v[0])} → ${JSON.stringify(v[1])}`).join('; ') || 'same settings'}</li>)}</ul>

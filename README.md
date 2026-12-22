@@ -178,6 +178,24 @@ It also shows what was searched for every direction and holding period, what sim
 
 Jobs run before the families and coverage were added show the per-hypothesis analysis only.
 
+### Research diagnosis
+
+When a run accepts nothing, investigate before searching again:
+
+```bash
+python -m alpha_lab.cli diagnose            # latest job; --job 5 for another
+```
+
+It rebuilds every candidate's trades from the job's discovery and validation periods only (the holdout stays sealed) and reports:
+
+1. **Family periods.** Each family lead's before-cost result month by month and by regime: repeatable, episodic (most profit from two months), or not repeatable; and whether different families earn in the same episodes.
+2. **Cost audit.** Per family lead: fixed charges, entry and exit spread, the share of trades flipped from profit to loss by costs, and entries in the first 30 minutes. A sensitivity table shows the average net result and leads in profit with statutory and brokerage charges only, with the current assumption, and with the measured spread once there is one. The lowest case is a sensitivity check, not evidence of viability.
+3. **Stability.** Validation in five blocks; Cochran's Q separates changing expectancy from too few observations and from results too imprecise to judge.
+4. **Family deduplication.** Consistency checks on the family bookkeeping (one lead each, the lead is the strongest on discovery data, every variant directly similar to its lead), and whether each variant earns significantly on trades of its own out of sample.
+5. **Data coverage.** Complete and short sessions, gaps inside sessions, missing spot or related-index data, contract rolls, outsized price jumps, and signals lost to missing bars.
+
+The Failure analysis tab has the same, with a button to run it.
+
 ### Research observations
 
 A failed hypothesis can still point at something worth watching. Keep it from its evidence report, or:

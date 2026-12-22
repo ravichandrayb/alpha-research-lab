@@ -38,6 +38,7 @@ class ResearchConfig:
     pair_features: int = 28               # features (by mutual information) used for pair tests
     regime_features: int = 25             # conditions tested inside each market regime
     beam: int = 16                        # combinations carried forward at each refinement step
+    family_cap: int = 2                   # at most this many look-alike candidates on the shortlist
     balance_shortlist: bool = True        # every direction and holding period gets places on the shortlist
     shortlist: int = 40                   # candidates sent on to validation
     min_rows: int = 100
@@ -97,6 +98,8 @@ class ResearchConfig:
             raise ValueError("slippage_bps must be >= 0 and lots >= 1")
         if self.spread_source not in ("auto", "assumed", "measured"):
             raise ValueError("spread_source must be 'auto', 'assumed' or 'measured'")
+        if self.family_cap < 1:
+            raise ValueError("family_cap must be at least 1")
         if self.impact_bps < 0:
             raise ValueError("impact_bps must be >= 0")
         if self.cost_mode not in ("current", "historical"):

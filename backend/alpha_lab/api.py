@@ -148,6 +148,22 @@ def blueprint(sessions=None, launch=None) -> Blueprint:
         start_job(out["id"])
         return jsonify(out), 201
 
+    @bp.get("/jobs/<int:i>/diagnosis")
+    def diagnosis(i):
+        with S() as s:
+            j = s.get(Job, i) or abort(404, "No such job")
+            return jsonify((j.summary or {}).get("diagnosis"))
+
+    @bp.post("/jobs/<int:i>/diagnosis")
+    def run_diagnosis(i):
+        from .diagnosis import run
+        with S() as s:
+            j = s.get(Job, i) or abort(404, "No such job")
+            d = run(s, i)
+            j.summary = {**(j.summary or {}), "diagnosis": d}
+            s.commit()
+            return jsonify(d)
+
     @bp.get("/patterns")
     def patterns():
         with S() as s:

@@ -34,6 +34,7 @@ export function useData(path, every = 0) {
     }
   }, [path])
   useEffect(() => {
+    if (!path) { set({ data: null, error: null, loading: false }); return undefined }
     set({ data: null, error: null, loading: true })
     load()
     if (!every) return undefined
