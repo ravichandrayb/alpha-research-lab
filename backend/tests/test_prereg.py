@@ -472,3 +472,40 @@ def test_bought_option_costs_are_reported_in_rupees():
     sess = pd.DatetimeIndex(t.day.unique()).to_numpy()
     lots = prereg._lots(t, sess, prereg.ResearchConfig(symbol="NIFTY"), 200.0)
     assert lots[1]["net"] - lots[0]["net"] == pytest.approx(47.2 * .8, rel=1e-6)     # 4/5 of brokerage and its GST saved
+
+
+@pytest.mark.parametrize("key", ["gap_option", "trend_option", "podcast_put_option", "podcast_call_option"])
+def test_every_signal_trades_options_with_the_fixed_exits(key):
+    m = _minute_walk(days=90, seed=12, trend=0.0 if key == "podcast_call_option" else 2e-4)
+    if key == "podcast_call_option":                                   # quiet days with sudden rallies: the call setup's case
+        for i in (20, 35, 50, 65, 80):
+            d = m.index.normalize().unique()[i]
+            for h in (11, 13):
+                sel = (m.index >= d + pd.Timedelta(hours=h)) & (m.index.normalize() == d)
+                m.loc[sel, ["open", "high", "low", "close"]] *= 1.004
+    D = prereg.Data("NIFTY", pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), 0.0, 1.0, m, "FUT1", _option_bars_from(m))
+    p = prereg.CATALOG[key].params
+    t = prereg.signal_option(D, p)
+    sig = prereg.SIGNALS[p["signal"]](m, p)
+    assert len(sig) and set(sig.side) <= {1, -1}
+    if key == "podcast_call_option":
+        assert (sig.side == 1).all()
+    if key == "podcast_put_option":
+        assert (sig.side == -1).all() and (pd.DatetimeIndex(sig.entry_ts).time > pd.Timestamp("09:20").time()).all()
+    if len(t):
+        assert set(t.why) <= {"target", "stop", "session end"}
+        assert (t[t.why == "target"].premium_out - t[t.why == "target"].premium_in >= 30 - 1e-6).all()
+        assert (t[t.why == "stop"].premium_out - t[t.why == "stop"].premium_in <= -15 + 1e-6).all()
+        assert (pd.DatetimeIndex(t.entry_ts)[1:] > pd.DatetimeIndex(t.exit_ts)[:-1]).all()
+
+
+def test_daily_signals_use_no_future_prices():
+    m = _minute_walk(days=60, seed=2, trend=1e-4)
+    p = {**prereg.CATALOG["trend_option"].params}
+    a = prereg.trend_signals(m, p)
+    cut = a.entry_ts.iloc[len(a) // 2]
+    m2 = m.copy()
+    m2.loc[m2.index >= cut, ["open", "high", "low", "close"]] *= 1.05
+    b = prereg.trend_signals(m2, p)
+    before = lambda x: x[x.entry_ts <= cut][["entry_ts", "side"]].reset_index(drop=True)
+    pd.testing.assert_frame_equal(before(a), before(b))

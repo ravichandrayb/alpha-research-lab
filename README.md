@@ -249,6 +249,8 @@ The benchmark separates a put spread's result into market exposure and the rest.
 
 `angle_option` trades the 45-degree angle rule by buying the at-the-money option of the nearest expiry (a call on an upward angle, a put on a downward one; the strike where call and put cost the same), and exits at +20 or -20 premium points, checked minute by minute on 1-minute option bars (both in one minute counts as the stop), or before 15:15. Load the bars from GFDL files with `import-option-bars <folder> --symbol NIFTY` (nearest expiry, strikes within 3% of the forward). Results are in rupees per lot after charges and an assumed spread.
 
+`gap_option`, `trend_option`, `podcast_put_option` and `podcast_call_option` trade the gap-fade, daily-trend and podcast signals the same way as `angle_option` (at-the-money option, nearest expiry, minute-by-minute exits, flat by 15:15), with a -15 / +30 premium-point stop and target. Signals come from 3-minute futures candles; the podcast setups include their pivot (R1/S1) conditions from the previous session.
+
 A catalogue idea can be registered with changed settings, for example `registered register angle_momentum --symbol NIFTY --set angle=45 --note "..."`. That is a new registration, with the change and its reason recorded, and it counts in the false-discovery correction for good.
 
 `registered benchmark put_spread_weekly --symbol NIFTY` compares a put spread with its market exposure (the hypothesis name comes straight after `benchmark`).
