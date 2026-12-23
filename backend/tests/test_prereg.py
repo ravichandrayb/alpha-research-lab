@@ -461,3 +461,14 @@ def test_gfdl_minute_option_bars_import_nearest_expiry_near_the_money(tmp_path):
     assert set(got.expiry.astype(str)) == {"2026-03-03"}                          # nearest expiry only
     assert (got.ts.dt.second == 0).all() and got.ts.min().time() == pd.Timestamp("09:15").time()
     assert got.strike.nunique() < ob.strike.nunique()                              # only near the money
+
+
+def test_bought_option_costs_are_reported_in_rupees():
+    m = _minute_walk(days=30, seed=9, trend=2.5e-4)
+    D = prereg.Data("NIFTY", pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), 0.0, 1.0, m, "FUT1", _option_bars_from(m))
+    t = prereg.angle_option(D, {**prereg.CATALOG["angle_option"].params, "angle": 30.0})
+    c = prereg._cost_items(t)
+    assert "total_bps" not in c and c["brokerage"] == pytest.approx(40) and c["total"] > 47
+    sess = pd.DatetimeIndex(t.day.unique()).to_numpy()
+    lots = prereg._lots(t, sess, prereg.ResearchConfig(symbol="NIFTY"), 200.0)
+    assert lots[1]["net"] - lots[0]["net"] == pytest.approx(47.2 * .8, rel=1e-6)     # 4/5 of brokerage and its GST saved

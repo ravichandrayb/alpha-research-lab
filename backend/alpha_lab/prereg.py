@@ -791,10 +791,16 @@ def _cost_items(t: pd.DataFrame) -> dict:
     out = {k: float(t[f"{k}_rs"].mean()) for k in COST_ITEMS if f"{k}_rs" in t}
     total = t[[f"{k}_rs" for k in COST_ITEMS if f"{k}_rs" in t]].sum(axis=1)
     out["total"] = float(total.mean())
-    out["total_bps"] = float((total / (t.risk * t.qty) * 1e4).mean())
     out["lot"] = sorted({int(x) for x in t.qty})
-    out["max_loss"] = float((t.risk * t.qty).mean())
+    if "risk" in t:                                    # spreads: also as a share of the most the trade can lose
+        out["total_bps"] = float((total / (t.risk * t.qty) * 1e4).mean())
+        out["max_loss"] = float((t.risk * t.qty).mean())
     return out
+
+
+def _unit(t: pd.DataFrame):
+    """Rupees per lot to the report's unit: bps of the maximum loss for spreads, rupees for bought options."""
+    return 1e4 / (t.risk * t.qty) if "risk" in t else 1.0
 
 
 def _lots(t: pd.DataFrame, sessions, cfg, target) -> list:
@@ -803,7 +809,7 @@ def _lots(t: pd.DataFrame, sessions, cfg, target) -> list:
     fixed = t.brokerage_rs + t.gst_on_brokerage_rs
     out = []
     for L in (1, 5, 10):
-        adj = t.assign(net=t.net + fixed * (1 - 1 / L) / (t.risk * t.qty) * 1e4)
+        adj = t.assign(net=t.net + fixed * (1 - 1 / L) * _unit(t))
         x = _summary(adj, sessions, cfg, target)
         out.append({"lots": L, "net": x.get("net"), "t": x.get("t"), "cost": float((adj.gross - adj.net).mean())})
     return out
@@ -980,9 +986,10 @@ def format_report(d: dict) -> str:
             L.append(f"    {'PASS' if g['passed'] else 'FAIL'}  {g['detail']}")
         c = s.get("costs_rs")
         if c:
-            L.append(f"  Costs per condor, rupees per lot (lot {'/'.join(map(str, c['lot']))}; average maximum loss ₹{c['max_loss']:,.0f}): "
+            L.append(f"  Costs per trade, rupees per lot (lot {'/'.join(map(str, c['lot']))}"
+                     + (f"; average maximum loss ₹{c['max_loss']:,.0f}" if "max_loss" in c else "") + "): "
                      + ", ".join(f"{k.replace('_', ' ')} ₹{c[k]:,.1f}" for k in COST_ITEMS if k in c)
-                     + f". Total ₹{c['total']:,.0f}, {c['total_bps']:.0f} bps of the maximum loss.")
+                     + f". Total ₹{c['total']:,.0f}" + (f", {c['total_bps']:.0f} bps of the maximum loss." if "total_bps" in c else "."))
             L.append("  Lots per order (brokerage is ₹20 an order whatever its size; the headline is 1): "
                      + "; ".join(f"{x['lots']} lot{'s' if x['lots'] > 1 else ''}: costs {x['cost']:.0f}, net {fx(x['net'])} (t {fx(x['t'], 2)})"
                                  for x in s.get("lots", [])) + ".")
