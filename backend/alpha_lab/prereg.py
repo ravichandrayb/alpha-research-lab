@@ -521,18 +521,137 @@ def angle_signals(m: pd.DataFrame, p: dict) -> pd.DataFrame:
 
 
 def angle_option(D: Data, p: dict) -> pd.DataFrame:
-    """The angle rule traded by buying the at-the-money option on the nearest expiry: a call on an upward
-    angle, a put on a downward one. Bought at the option's first 1-minute bar at the entry candle's open,
-    then watched minute by minute: out at +`target` premium points or -`stop` points, whichever its high
-    or low reaches first (both in one minute counts as the stop), or at the last bar before `flat`.
-    Fills pay the assumed half-spread each way; one lot per order. One position at a time. Results in
-    rupees per lot."""
-    O, m = D.option_bars, D.minute
-    if O is None or O.empty or m is None or m.empty:
+    """The angle rule traded by buying the at-the-money option (see option_trades)."""
+    if D.minute is None or D.minute.empty:
         return _finish([])
-    sig = angle_signals(m, p)
-    if sig.empty:
+    return option_trades(D, angle_signals(D.minute, p), p)
+
+
+def _rma(x, n):
+    return x.ewm(alpha=1 / n, adjust=False).mean()
+
+
+def _indicators(b: pd.DataFrame, st_len: int, st_mult: float, bb_sd: float) -> pd.DataFrame:
+    """Bollinger (20, bb_sd), RSI(14), ADX(14), raw stochastic %K(14) (Williams %R + 100), Supertrend
+    (st_len, st_mult), and classic pivots from the previous session's high, low and close."""
+    c, h, l = b.close, b.high, b.low
+    sma, sd = c.rolling(20).mean(), c.rolling(20).std(ddof=0)
+    d = c.diff()
+    rsi = 100 - 100 / (1 + _rma(d.clip(lower=0), 14) / _rma((-d).clip(lower=0), 14))
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    up, dn = h.diff(), -l.diff()
+    pdm = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), b.index)
+    mdm = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), b.index)
+    a14 = _rma(tr, 14)
+    pdi, mdi = 100 * _rma(pdm, 14) / a14, 100 * _rma(mdm, 14) / a14
+    adx = _rma(100 * (pdi - mdi).abs() / (pdi + mdi), 14)
+    k = 100 * (c - l.rolling(14).min()) / (h.rolling(14).max() - l.rolling(14).min())
+    atr = _rma(tr, st_len).to_numpy()
+    hl2 = ((h + l) / 2).to_numpy()
+    ub, lb, cc = hl2 + st_mult * atr, hl2 - st_mult * atr, c.to_numpy()
+    fu, fl, dirn = ub.copy(), lb.copy(), np.ones(len(b))
+    for i in range(1, len(b)):
+        fu[i] = ub[i] if (ub[i] < fu[i - 1] or cc[i - 1] > fu[i - 1]) else fu[i - 1]
+        fl[i] = lb[i] if (lb[i] > fl[i - 1] or cc[i - 1] < fl[i - 1]) else fl[i - 1]
+        dirn[i] = 1 if cc[i] > fu[i - 1] else (-1 if cc[i] < fl[i - 1] else dirn[i - 1])
+    day = b.index.normalize()
+    daily = b.groupby(day).agg(H=("high", "max"), L=("low", "min"), C=("close", "last")).shift()
+    piv = (daily.H + daily.L + daily.C) / 3
+    r1, s1 = (2 * piv - daily.L).reindex(day).to_numpy(), (2 * piv - daily.H).reindex(day).to_numpy()
+    return pd.DataFrame({"bbu": sma + bb_sd * sd, "bbl": sma - bb_sd * sd, "rsi": rsi, "adx": adx, "k": k,
+                         "st_up": dirn > 0, "r1": r1, "s1": s1}, index=b.index)
+
+
+def _next_open(b: pd.DataFrame, when) -> pd.DataFrame:
+    """Signals decided at candle closes `when`, entered at the next candle's open in the same session."""
+    day = b.index.normalize()
+    nxt = pd.Series(b.index, index=b.index).shift(-1)
+    same = pd.Series(day, index=b.index).shift(-1) == day
+    ok = when & same.to_numpy()
+    return pd.DataFrame({"entry_ts": nxt[ok].to_numpy(), "price": b.open.shift(-1)[ok].to_numpy()})
+
+
+def podcast_signals(m: pd.DataFrame, p: dict) -> pd.DataFrame:
+    """The podcast's setups on 3-minute futures candles, judged at each close. Call: close above the upper
+    Bollinger band (20, 3.5) and above R1, Supertrend (10, 3) up, RSI above 75, Williams %R above -10.
+    Put: close below the lower band (20, 2) and below S1, Supertrend (10, 4) down, RSI below 25, ADX below 30,
+    after 09:20. Entries until 15:00."""
+    b = three_minute(m)
+    t = b.index.time
+    late = np.array([x <= time(15, 0) for x in t])
+    if p["side"] == "call":
+        x = _indicators(b, 10, 3.0, 3.5)
+        when = ((b.close > x.bbu) & (b.close > x.r1) & x.st_up & (x.rsi > 75) & (x.k > 90)).to_numpy() & late
+        out = _next_open(b, when).assign(side=1)
+    else:
+        x = _indicators(b, 10, 4.0, 2.0)
+        after = np.array([v >= time(9, 20) for v in t])
+        when = ((b.close < x.bbl) & (b.close < x.s1) & ~x.st_up & (x.rsi < 25) & (x.adx < 30)).to_numpy() & late & after
+        out = _next_open(b, when).assign(side=-1)
+    return out
+
+
+def gap_signals(m: pd.DataFrame, p: dict) -> pd.DataFrame:
+    """Against an unusually large opening gap (beyond `gap_sd` standard deviations of the past `window`
+    gaps, same contract): a put after a gap up, a call after a gap down, entered at the 09:18 candle's open."""
+    b = three_minute(m)
+    day = b.index.normalize()
+    g = b.groupby(day)
+    first, last = g.open.first(), g.close.last()
+    exp_first = g.expiry.first() if "expiry" in b else pd.Series(0, index=first.index)
+    exp_last = g.expiry.last() if "expiry" in b else pd.Series(0, index=first.index)
+    gap = np.log(first / last.shift()) * 1e4
+    gap[exp_first != exp_last.shift()] = np.nan
+    rows = []
+    for i, d in enumerate(first.index):
+        past = gap.iloc[max(0, i - p["window"]):i].dropna()
+        x = gap.iloc[i]
+        if len(past) < p["window"] // 2 or not np.isfinite(x) or abs(x) <= p["gap_sd"] * past.std(ddof=1):
+            continue
+        k = b.index[(day == d)]
+        if len(k) > 1:
+            rows.append({"entry_ts": k[1], "price": float(b.open.loc[k[1]]), "side": -int(np.sign(x))})
+    return pd.DataFrame(rows)
+
+
+def trend_signals(m: pd.DataFrame, p: dict) -> pd.DataFrame:
+    """In the direction of the last `lookback` sessions' move (closes up to the previous session), every day
+    at the 09:18 candle's open."""
+    b = three_minute(m)
+    day = b.index.normalize()
+    close = b.groupby(day).close.last()
+    sig = np.sign(close / close.shift(p["lookback"]) - 1).shift()
+    rows = []
+    for d, s_ in sig.dropna().items():
+        if s_ == 0:
+            continue
+        k = b.index[day == d]
+        if len(k) > 1:
+            rows.append({"entry_ts": k[1], "price": float(b.open.loc[k[1]]), "side": int(s_)})
+    return pd.DataFrame(rows)
+
+
+SIGNALS = {"angle": angle_signals, "podcast": podcast_signals, "gap": gap_signals, "trend": trend_signals}
+
+
+def signal_option(D: Data, p: dict) -> pd.DataFrame:
+    """Any registered signal traded by buying the at-the-money option (see option_trades)."""
+    if D.minute is None or D.minute.empty:
         return _finish([])
+    return option_trades(D, SIGNALS[p["signal"]](D.minute, p), p)
+
+
+def option_trades(D: Data, sig: pd.DataFrame, p: dict) -> pd.DataFrame:
+    """Buy the at-the-money option of the nearest expiry on each signal: a call for side +1, a put for -1.
+    At the money is the strike where call and put cost the same at that minute. Bought at the option's
+    first 1-minute bar at the signal's entry time, then watched minute by minute: out at +`target` premium
+    points or -`stop` points, whichever its high or low reaches first (both in one minute counts as the
+    stop), or at the last bar before `flat`. Fills pay the assumed half-spread each way; one lot per
+    order; one position at a time. Results in rupees per lot."""
+    O = D.option_bars
+    if O is None or O.empty or sig is None or sig.empty:
+        return _finish([])
+    sig = sig.sort_values("entry_ts").reset_index(drop=True)
     O = O.assign(d=O.ts.dt.normalize(), exp=pd.to_datetime(O.expiry))
     byday = {d: g for d, g in O.groupby("d")}
     flat = time.fromisoformat(p["flat"])
@@ -584,7 +703,7 @@ def angle_option(D: Data, p: dict) -> pd.DataFrame:
         gross = (out - px0) * qty
         net = (out - h_out - px0 - h_in) * qty - charges
         rows.append({"day": t0.normalize(), "end": end.normalize(), "gross": gross, "cost": gross - net, "position": x.side,
-                     "angle": x.angle, "entry_ts": t0, "exit_ts": end, "why": why, "strike": k, "right": right,
+                     "angle": getattr(x, "angle", None), "entry_ts": t0, "exit_ts": end, "why": why, "strike": k, "right": right,
                      "expiry": exp.date(), "premium_in": px0, "premium_out": out, "qty": qty,
                      "spread_rs": (h_in + h_out) * qty, **{f"{kk}_rs": v for kk, v in parts.items()}})
         busy_until = end
@@ -652,6 +771,30 @@ CATALOG = {d.key: d for d in [
                {"bar": "3min", "swing": 3, "atr": 14, "angle": 45.0, "min_bars": 5, "max_bars": 30, "first": "09:30",
                 "last": "14:45", "flat": "15:15", "strike": "ATM by put-call parity", "expiry": "nearest", "target": 20.0, "stop": 20.0},
                angle_option, 200.0),
+    Definition("gap_option", "Buy an option against a large opening gap",
+               "The gap-fade signal traded with options: a put after an unusually large gap up, a call after a large gap "
+               "down, at the 09:18 candle. Fixed premium exits: -15 or +30 points.",
+               "options1m", "rupees per lot per trade",
+               {"signal": "gap", "gap_sd": 1.0, "window": 60, "flat": "15:15", "strike": "ATM by put-call parity",
+                "expiry": "nearest", "target": 30.0, "stop": 15.0}, signal_option, 200.0),
+    Definition("trend_option", "Buy an option in the direction of the 20-day trend",
+               "The daily-trend signal traded with options: each morning at 09:18, a call if the index rose over the last "
+               "20 sessions, a put if it fell. Fixed premium exits: -15 or +30 points, flat by 15:15.",
+               "options1m", "rupees per lot per trade",
+               {"signal": "trend", "lookback": 20, "flat": "15:15", "strike": "ATM by put-call parity", "expiry": "nearest",
+                "target": 30.0, "stop": 15.0}, signal_option, 200.0),
+    Definition("podcast_put_option", "Podcast put setup, buying the at-the-money put",
+               "The podcast's put setup on 3-minute futures candles (lower band 20/2, below S1, Supertrend 10/4 down, "
+               "RSI below 25, ADX below 30, after 09:20), buying the put. Fixed premium exits: -15 or +30 points.",
+               "options1m", "rupees per lot per trade",
+               {"signal": "podcast", "side": "put", "flat": "15:15", "strike": "ATM by put-call parity", "expiry": "nearest",
+                "target": 30.0, "stop": 15.0}, signal_option, 200.0),
+    Definition("podcast_call_option", "Podcast call setup, buying the at-the-money call",
+               "The podcast's call setup on 3-minute futures candles (upper band 20/3.5, above R1, Supertrend 10/3 up, "
+               "RSI above 75, Williams %R above -10), buying the call. Fixed premium exits: -15 or +30 points.",
+               "options1m", "rupees per lot per trade",
+               {"signal": "podcast", "side": "call", "flat": "15:15", "strike": "ATM by put-call parity", "expiry": "nearest",
+                "target": 30.0, "stop": 15.0}, signal_option, 200.0),
     Definition("put_spread_weekly", "Weekly put credit spread, held all week",
                "Index puts are persistently expensive because funds buy them as crash insurance, and the market drifts up "
                "over time. Held for the whole week, the expected move is larger than in the two-day condor while two legs halve "
